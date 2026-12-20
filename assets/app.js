@@ -7,6 +7,7 @@
   const M = window.CGMath || null;
   const AI = window.CGAI || null;
   const AIUI = window.CGAIUI || null;
+  const N = window.CGNotes || null;
 
   const STORAGE_KEY = 'cg_sprint_progress_v1';
   const EXAM_SECONDS = 120 * 60;
@@ -33,7 +34,8 @@
     { id: 'practice', label: '专项练习', icon: 'practice' },
     { id: 'lab', label: '交互实验室', icon: 'lab' },
     { id: 'exam', label: '模拟考场', icon: 'exam' },
-    { id: 'wrong', label: '错题本', icon: 'wrong' }
+    { id: 'wrong', label: '错题本', icon: 'wrong' },
+    { id: 'notes', label: '学习笔记', icon: 'notes' }
   ];
   const VIEW_MAP = Object.fromEntries(VIEWS.map((v) => [v.id, v]));
 
@@ -44,6 +46,7 @@
     lab: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6M10 3v5.5L5.2 17A2.2 2.2 0 0 0 7.1 20h9.8a2.2 2.2 0 0 0 1.9-3L14 8.5V3"/><path d="M8 14h8"/></svg>',
     exam: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
     wrong: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18l-6-4-6 4V3z"/></svg>',
+    notes: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h11l3 3v13a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Z"/><path d="M8 10h8M8 14h8M8 18h5"/></svg>',
     shuffle: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3h5v5M4 20l17-17M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>',
     arrowRight: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>',
     arrowLeft: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M11 18l-6-6 6-6"/></svg>',
@@ -800,6 +803,8 @@
     const cachedAI = getAICache('practice', q.id);
     const aiLabel = cachedAI && cachedAI.data ? ('AI 评卷 · ' + formatNumber(cachedAI.data.score, 1) + '/' + formatNumber(cachedAI.data.full, 1)) : 'AI 评卷';
     const aiBtn = '<button class="btn btn-ai" type="button" data-action="open-ai" data-qid="' + q.id + '" data-source="practice">' + icon('sparkles') + aiLabel + '</button>';
+    const noteCount = N && N.countForQuestion ? N.countForQuestion(q.id) : 0;
+    const noteBtn = N ? '<button class="btn btn-soft" type="button" data-action="open-question-note" data-qid="' + q.id + '">' + icon('notes') + (noteCount ? '笔记 (' + noteCount + ')' : '记笔记') + '</button>' : '';
 
     return '<div class="page-enter">' +
       pageHead('专项练习', '按章按考点刷题', '先独立写下关键步骤与结论，再对照标准推导与 SVG 图解自评。') +
@@ -815,7 +820,7 @@
           '<textarea class="answer-input" data-draft="' + q.id + '" placeholder="在这里写下你的核心步骤、公式推导或结论（草稿自动保存本机）…" aria-label="我的作答">' + escapeHtml(draft) + '</textarea>' +
           '<div class="answer-actions">' +
             (!revealed ? '<button class="btn btn-primary" type="button" data-action="practice-reveal" data-id="' + q.id + '">' + icon('book') + '查看参考答案与图解</button>' : '') +
-            aiBtn +
+            aiBtn + noteBtn +
           '</div>' +
           (revealed ? referenceHTML(q, true) : '') +
         '</div>' +
@@ -1235,11 +1240,14 @@
     }
     const cards = weak.map((q) => {
       const ch = CHAPTER_MAP[q.chapter];
+      const nCount = N && N.countForQuestion ? N.countForQuestion(q.id) : 0;
+      const nBtn = N ? '<button class="btn btn-soft btn-sm" type="button" data-action="open-question-note" data-qid="' + q.id + '">' + icon('notes') + (nCount ? '笔记 (' + nCount + ')' : '记笔记') + '</button>' : '';
       return '<article class="wrong-card">' +
         '<div class="wrong-meta"><span class="badge badge-dark">' + escapeHtml(q.id) + ' · ' + escapeHtml(ch ? ch.label : '') + '</span>' + typeBadge(q) + '</div>' +
         '<h3>' + escapeHtml(q.title) + '</h3>' +
         '<p>' + escapeHtml(stemPreview(q.stem, 130)) + '</p>' +
         '<div class="wrong-foot">' +
+          nBtn +
           '<button class="btn btn-soft btn-sm" type="button" data-action="remove-weak" data-id="' + q.id + '">' + icon('check') + '标为掌握</button>' +
           '<button class="btn btn-primary btn-sm" type="button" data-action="redo-question" data-id="' + q.id + '">' + icon('play') + '重做</button>' +
         '</div></article>';
@@ -1407,6 +1415,7 @@
     if (state.view === 'lab') return labHTML();
     if (state.view === 'exam') return examHTML();
     if (state.view === 'wrong') return wrongHTML();
+    if (state.view === 'notes') return N ? N.renderView() : '';
     return dashboardHTML();
   }
 
@@ -1522,6 +1531,10 @@
       case 'open-ai': {
         const q = QUESTION_MAP[el.dataset.qid];
         if (q) openAIGrading(q, el.dataset.source === 'exam' ? 'exam' : 'practice');
+        return;
+      }
+      case 'open-question-note': {
+        if (N && el.dataset.qid) N.openForQuestion(el.dataset.qid);
         return;
       }
       case 'knowledge-chapter': state.knowledgeChapter = el.dataset.id || 'ch1'; render({ scroll: true }); return;
@@ -1666,6 +1679,7 @@
   }
 
   function handleKeydown(event) {
+    if (N && N.isLightboxOpen && N.isLightboxOpen()) return;
     if (event.key === 'Escape') { closeSidebar(); return; }
     if (AIUI && AIUI.isOpen && AIUI.isOpen()) return;
     if (event.target && /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName)) return;
@@ -1697,6 +1711,24 @@
     rebuildPracticeQueue();
     const ex = state.progress.exam;
     if (ex && ex.active && !ex.submitted && examRemaining(ex) <= 0) finishExam(true, { render: false, quiet: true });
+    if (N && N.init) {
+      N.init({
+        isActiveView: function () { return state.view === 'notes'; },
+        getChapters: function () { return ALL_CHAPTERS; },
+        getQuestions: function () { return ALL_QUESTIONS; },
+        getQuestionById: function (id) { return QUESTION_MAP[id] || null; },
+        navigateToNotes: function () { navigate('notes'); },
+        openQuestion: function (qid) { practiceAt(qid, false); },
+        toast: infoToast,
+        onUpdate: function (opts) {
+          if (state.view === 'notes' || (opts && opts.fromInit && (state.view === 'practice' || state.view === 'wrong'))) {
+            render({ scroll: false });
+          } else {
+            renderSidebar();
+          }
+        }
+      });
+    }
     render({ scroll: false });
     tick();
     setInterval(tick, 1000);
