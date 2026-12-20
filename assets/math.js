@@ -189,10 +189,17 @@
           return NodeFilter.FILTER_REJECT;
         }
         let p = node.parentElement;
-        while (p && p !== container) {
-          if (SKIP_TAGS.has(p.tagName) || p.hasAttribute('data-tex') || p.classList.contains('katex')) {
+        while (p) {
+          if (
+            SKIP_TAGS.has(p.tagName) ||
+            p.isContentEditable ||
+            (p.getAttribute && p.getAttribute('contenteditable') === 'true') ||
+            p.hasAttribute('data-tex') ||
+            p.classList.contains('katex')
+          ) {
             return NodeFilter.FILTER_REJECT;
           }
+          if (p === container) break;
           p = p.parentElement;
         }
         return NodeFilter.FILTER_ACCEPT;
@@ -244,6 +251,7 @@
     }
     let rendered = 0, failed = 0, pending = 0;
     for (const el of list) {
+      if (el.isContentEditable || (el.closest && el.closest('[contenteditable="true"]'))) continue;
       if (el.getAttribute('data-math-state') === 'done') continue;
       const source = normalizeTex(el.getAttribute('data-tex') || '');
       const display = isDisplayEl(el);

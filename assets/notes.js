@@ -1,10 +1,11 @@
-/* CG · 图形学冲刺舱 —— 学习笔记模块
+/* CG · 图形学冲刺舱 —— Word 式图文混排学习笔记模块
  * 特性：
+ * - 所见即所得 contenteditable="true" 文档编辑器（#notesRichEditor），图片原位插入、严格保持「文字→图→文字」顺序
+ * - 删除冗余底部上传框与分离图库，顶栏简洁保留「插入图片」与「粘贴截图」按钮
  * - IndexedDB 持久化（cg_sprint_notes_db_v1 / notes，异常环境优雅降级 localStorage）
- * - 全场景 Ctrl+V 粘贴截图（window 捕获阶段、空态/编辑/预览全支持、兼容空 MIME / text/html dataURI / navigator.clipboard.read() 兜底）
- * - 串行队列防快速连按吞图 + Canvas 自动压缩（长边 ≤ 1400px，JPEG 0.85）
- * - 正文光标处内联插入 ![截图 N](note-img:<id>)，预览态原位图文混排 + KaTeX 公式 + 灯箱大图查看
- * - 与题库双向联动、按章筛选、关键词搜索、笔记包 JSON 导入导出（按 id 合并去重）
+ * - 全场景 Ctrl+V 粘贴截图（window 捕获阶段、空态/编辑/预览全支持、兼容空 MIME 魔数 / text/html dataURI / navigator.clipboard.read() 兜底）
+ * - 串行队列防快速连按吞图 + Canvas 自动压缩（长边 ≤ 1400px，JPEG 0.85）+ 灯箱大图查看 + Backspace/Delete 删图
+ * - 无损序列化存储（![截图](note-img:<id>)），预览态按完全相同顺序渲染 KaTeX 公式与原位大图
  */
 (function (root) {
   'use strict';
@@ -60,6 +61,8 @@
     uploadQueue: [],
     processingQueue: false,
     lastPasteAt: 0,
+    savedRange: null,
+    savedRangeNoteId: null,
     saveTimer: null,
     dirtyId: null,
     lightbox: { open: false, src: '', name: '', size: 0 }
@@ -297,15 +300,10 @@
       }
       const b = new Uint8Array(buf);
       if (b.length < 4) return false;
-      // PNG: 89 50 4E 47
       if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47) return true;
-      // JPEG: FF D8 FF
       if (b[0] === 0xFF && b[1] === 0xD8 && b[2] === 0xFF) return true;
-      // GIF: 47 49 46 38
       if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) return true;
-      // BMP: 42 4D
       if (b[0] === 0x42 && b[1] === 0x4D) return true;
-      // WebP: RIFF....WEBP
       if (b.length >= 12 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
           b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) return true;
       return false;
@@ -334,7 +332,6 @@
 
     const byMimeOrExt = /^image\//i.test(type) || /\.(png|jpe?g|jfif|webp|gif|bmp)$/i.test(name);
     if (!byMimeOrExt) {
-      // 兼容 Windows 截图工具 MIME 为空且无后缀的场景：校验二进制魔数或尝试图像解码
       const magicOk = await hasImageMagicBytes(file);
       if (!magicOk && !opts.allowUnknownType) {
         throw new Error('仅支持 JPG / PNG / WebP / GIF / BMP 图片');
@@ -411,6 +408,421 @@
     }
   }
 
+  function extractClipboardImages(clipboardData) {
+    if (!clipboardData) return [];
+    const files = [];
+    const items = clipboardData.items ? Array.from(clipboardData.items) : [];
+    for (const item of items) {
+      if (!item || item.kind !== 'file') continue;
+      const t = String(item.type || '');
+      if (/^image\//i.test(t) || !t) {
+        const f = item.getAsFile();
+        if (f && (f.size > 0 || /^image\//i.test(f.type || ''))) files.push(f);
+      }
+    }
+    if (!files.length && clipboardData.files && clipboardData.files.length) {
+      for (const f of Array.from(clipboardData.files)) {
+        if (!f) continue;
+        const t = String(f.type || '');
+        const n = String(f.name || '');
+        if (/^image\//i.test(t) || !t || /\.(png|jpe?g|jfif|webp|gif|bmp)$/i.test(n)) files.push(f);
+      }
+    }
+    if (!files.length && typeof clipboardData.getData === 'function') {
+      const html = clipboardData.getData('text/html') || '';
+      if (html) extractImagesFromHtml(html).forEach((b) => files.push(b));
+    }
+    return files;
+  }
+
+  /* ================= Word 式富文本 DOM 构造、序列化与选区管理 ================= */
+  function createDocLineEl(text) {
+    const div = doc.createElement('div');
+    div.className = 'notes-doc-line';
+    if (text) div.textContent = text;
+    else div.appendChild(doc.createElement('br'));
+    return div;
+  }
+
+  function createDocFigureHTML(img, alt) {
+    const label = (alt && alt.trim()) ? alt.trim() : (img.name || '截图');
+    return '<figure class="notes-doc-img" contenteditable="false" data-img-id="' + attr(img.id) + '">' +
+      '<img src="' + attr(img.dataUrl) + '" alt="' + attr(label) + '" data-notes-action="lightbox" data-img-id="' + attr(img.id) + '">' +
+      '<button type="button" class="notes-doc-img-del" data-notes-action="remove-doc-img" data-img-id="' + attr(img.id) + '" aria-label="删除图片">×</button>' +
+    '</figure>';
+  }
+
+  function createDocFigureEl(img, alt) {
+    const wrap = doc.createElement('div');
+    wrap.innerHTML = createDocFigureHTML(img, alt);
+    return wrap.firstChild;
+  }
+
+  /** 将 note.content + note.images 还原为所见即所得 HTML（历史未引用图片自动追加文末） */
+  function buildEditorHTML(note) {
+    const text = String(note.content || '').replace(/\r\n?/g, '\n');
+    const imgMap = Object.fromEntries((note.images || []).map((img) => [img.id, img]));
+    const usedIds = new Set();
+    const parts = [];
+
+    const pushTextBlock = (chunk, trimLeadNl, trimTrailNl) => {
+      let s = chunk;
+      if (trimLeadNl && s.startsWith('\n')) s = s.slice(1);
+      if (trimTrailNl && s.endsWith('\n')) s = s.slice(0, -1);
+      if (!s) return;
+      s.split('\n').forEach((line) => {
+        parts.push('<div class="notes-doc-line">' + (line ? esc(line) : '<br>') + '</div>');
+      });
+    };
+
+    let last = 0;
+    let m;
+    let hadPrevImg = false;
+    INLINE_IMG_RE.lastIndex = 0;
+    while ((m = INLINE_IMG_RE.exec(text))) {
+      const before = text.slice(last, m.index);
+      if (before) pushTextBlock(before, hadPrevImg, true);
+      const alt = (m[1] || '').trim() || '截图';
+      const img = imgMap[m[2]];
+      if (img) {
+        usedIds.add(img.id);
+        parts.push(createDocFigureHTML(img, alt));
+        hadPrevImg = true;
+      }
+      last = m.index + m[0].length;
+    }
+    const tail = text.slice(last);
+    if (tail) pushTextBlock(tail, hadPrevImg, false);
+
+    // 兼容旧笔记：未在正文中引用的图片统一追加在文末
+    (note.images || []).forEach((img, idx) => {
+      if (!usedIds.has(img.id)) {
+        parts.push(createDocFigureHTML(img, '截图 ' + (idx + 1)));
+      }
+    });
+
+    // 确保文档始终有可点击落光标的行（特别是空文档或文末为图片时）
+    if (!parts.length || parts[parts.length - 1].startsWith('<figure')) {
+      parts.push('<div class="notes-doc-line"><br></div>');
+    }
+    return parts.join('');
+  }
+
+  /** 将 #notesRichEditor 的 DOM 子树按严格先后顺序无损序列化为 note.content，并同步有效图片集合 */
+  function serializeEditor(editorEl, note) {
+    if (!editorEl) return { content: note ? note.content : '', usedIds: new Set() };
+    const blocks = [];
+    const usedIds = new Set();
+    let inlineBuf = '';
+
+    const flushInline = () => {
+      if (inlineBuf !== '') {
+        blocks.push({ kind: 'text', text: inlineBuf });
+        inlineBuf = '';
+      }
+    };
+
+    const isBlockTag = (tag) => /^(DIV|P|LI|H[1-6]|BLOCKQUOTE|PRE|SECTION|ARTICLE)$/.test(tag);
+
+    function walkBlockChildren(el) {
+      let lineBuf = '';
+      const children = Array.from(el.childNodes);
+      // 单个 <br> 占位的空行：只产出 1 个空文本块
+      if (children.length === 1 && children[0].nodeType === 1 && children[0].tagName === 'BR') {
+        blocks.push({ kind: 'text', text: '' });
+        return;
+      }
+      for (let i = 0; i < children.length; i++) {
+        const ch = children[i];
+        if (ch.nodeType === 3) {
+          lineBuf += (ch.nodeValue || '').replace(/\u200B/g, '');
+        } else if (ch.nodeType === 1) {
+          if (ch.classList && ch.classList.contains('notes-doc-img')) {
+            if (lineBuf !== '') { blocks.push({ kind: 'text', text: lineBuf }); lineBuf = ''; }
+            const id = ch.getAttribute('data-img-id') || '';
+            if (id) {
+              usedIds.add(id);
+              const imgEl = ch.querySelector('img');
+              blocks.push({ kind: 'img', id: id, alt: (imgEl && imgEl.getAttribute('alt')) || '截图' });
+            }
+          } else if (ch.tagName === 'BR') {
+            // 忽略非空块末尾浏览器自动补的哨兵 <br>
+            const isTrailingSentinel = (i === children.length - 1) && lineBuf !== '';
+            if (!isTrailingSentinel) {
+              blocks.push({ kind: 'text', text: lineBuf });
+              lineBuf = '';
+            }
+          } else if (isBlockTag(ch.tagName)) {
+            if (lineBuf !== '') { blocks.push({ kind: 'text', text: lineBuf }); lineBuf = ''; }
+            walkBlockChildren(ch);
+          } else {
+            lineBuf += (ch.textContent || '').replace(/\u200B/g, '');
+          }
+        }
+      }
+      if (lineBuf !== '' || children.length === 0) {
+        blocks.push({ kind: 'text', text: lineBuf });
+      }
+    }
+
+    for (const node of Array.from(editorEl.childNodes)) {
+      if (node.nodeType === 3) {
+        inlineBuf += (node.nodeValue || '').replace(/\u200B/g, '');
+      } else if (node.nodeType === 1) {
+        if (node.classList && node.classList.contains('notes-doc-img')) {
+          flushInline();
+          const id = node.getAttribute('data-img-id') || '';
+          if (id) {
+            usedIds.add(id);
+            const imgEl = node.querySelector('img');
+            blocks.push({ kind: 'img', id: id, alt: (imgEl && imgEl.getAttribute('alt')) || '截图' });
+          }
+        } else if (node.tagName === 'BR') {
+          blocks.push({ kind: 'text', text: inlineBuf });
+          inlineBuf = '';
+        } else if (isBlockTag(node.tagName)) {
+          flushInline();
+          walkBlockChildren(node);
+        } else {
+          inlineBuf += (node.textContent || '').replace(/\u200B/g, '');
+        }
+      }
+    }
+    flushInline();
+
+    // 去掉文末仅作光标占位的单个空行（保持数据干净，加载时会自动恢复可点空行）
+    while (blocks.length > 0 && blocks[blocks.length - 1].kind === 'text' && blocks[blocks.length - 1].text === '') {
+      // 若前一项也是空文本行，仅去掉最后一个占位；若最后紧接图片则去掉图片下方的自动占位空行
+      blocks.pop();
+      if (blocks.length && blocks[blocks.length - 1].kind === 'img') break;
+    }
+
+    const lines = blocks.map((b) => {
+      if (b.kind === 'img') return '![' + String(b.alt || '截图').replace(/[\[\]]/g, '') + '](note-img:' + b.id + ')';
+      return b.text;
+    });
+    return { content: lines.join('\n'), usedIds: usedIds };
+  }
+
+  function updateEditorEmptyClass(editorEl) {
+    if (!editorEl) return;
+    const hasImg = !!editorEl.querySelector('.notes-doc-img');
+    const hasText = (editorEl.textContent || '').replace(/[\u200B\s]/g, '').length > 0;
+    editorEl.classList.toggle('is-empty', !hasImg && !hasText);
+  }
+
+  function saveCurrentSelection() {
+    if (!doc || !root.getSelection) return;
+    const editor = doc.getElementById('notesRichEditor');
+    if (!editor) return;
+    const sel = root.getSelection();
+    if (!sel || sel.rangeCount === 0) return;
+    const range = sel.getRangeAt(0);
+    if (editor.contains(range.commonAncestorContainer)) {
+      state.savedRange = range.cloneRange();
+      state.savedRangeNoteId = editor.getAttribute('data-note-id') || null;
+    }
+  }
+
+  function placeCaretAtStart(el) {
+    if (!el || !root.getSelection || !doc.createRange) return;
+    const range = doc.createRange();
+    if (el.firstChild && el.firstChild.nodeType === 3) {
+      range.setStart(el.firstChild, 0);
+    } else {
+      range.setStart(el, 0);
+    }
+    range.collapse(true);
+    const sel = root.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    state.savedRange = range.cloneRange();
+    const editor = doc.getElementById('notesRichEditor');
+    state.savedRangeNoteId = editor ? editor.getAttribute('data-note-id') : null;
+  }
+
+  function placeCaretAtEnd(el) {
+    if (!el || !root.getSelection || !doc.createRange) return;
+    const range = doc.createRange();
+    range.selectNodeContents(el);
+    range.collapse(false);
+    const sel = root.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    state.savedRange = range.cloneRange();
+    const editor = doc.getElementById('notesRichEditor');
+    state.savedRangeNoteId = editor ? editor.getAttribute('data-note-id') : null;
+  }
+
+  function findTopLevelChild(editor, node) {
+    let cur = node;
+    while (cur && cur !== editor && cur.parentNode !== editor) cur = cur.parentNode;
+    return (cur && cur.parentNode === editor) ? cur : null;
+  }
+
+  function isLineBlockEmpty(el) {
+    if (!el || el.nodeType !== 1) return true;
+    if (el.querySelector('.notes-doc-img')) return false;
+    return (el.textContent || '').replace(/[\u200B]/g, '').length === 0;
+  }
+
+  function getRangeInEditor(editor, noteId) {
+    if (root.getSelection) {
+      const sel = root.getSelection();
+      if (sel && sel.rangeCount > 0) {
+        const r = sel.getRangeAt(0);
+        if (editor.contains(r.commonAncestorContainer)) return r.cloneRange();
+      }
+    }
+    if (state.savedRange && state.savedRangeNoteId === noteId && editor.contains(state.savedRange.commonAncestorContainer)) {
+      return state.savedRange.cloneRange();
+    }
+    const r = doc.createRange();
+    r.selectNodeContents(editor);
+    r.collapse(false);
+    return r;
+  }
+
+  /** 直接操作 DOM 在光标原位插入图片块，并自动在下方落光标（不重绘编辑器、零闪烁） */
+  function insertFigureAtCaret(editor, noteId, img, alt) {
+    const range = getRangeInEditor(editor, noteId);
+    if (!range.collapsed) range.deleteContents();
+
+    const fig = createDocFigureEl(img, alt);
+    let afterLine = null;
+
+    if (range.startContainer === editor) {
+      const refNode = editor.childNodes[range.startOffset] || null;
+      if (refNode && refNode.nodeType === 1 && !refNode.classList.contains('notes-doc-img') && isLineBlockEmpty(refNode)) {
+        editor.replaceChild(fig, refNode);
+      } else {
+        editor.insertBefore(fig, refNode);
+      }
+    } else {
+      const topNode = findTopLevelChild(editor, range.startContainer);
+      if (!topNode) {
+        editor.appendChild(fig);
+      } else if (topNode.nodeType === 3) {
+        // 顶层裸文本节点：拆分为前段、图片、后段
+        const fullText = topNode.nodeValue || '';
+        const offset = Math.max(0, Math.min(fullText.length, range.startOffset));
+        const beforeText = fullText.slice(0, offset);
+        const afterText = fullText.slice(offset);
+        const ref = topNode.nextSibling;
+        if (beforeText) editor.replaceChild(createDocLineEl(beforeText), topNode);
+        else editor.removeChild(topNode);
+        editor.insertBefore(fig, ref);
+        if (afterText) {
+          afterLine = createDocLineEl(afterText);
+          editor.insertBefore(afterLine, fig.nextSibling);
+        }
+      } else if (topNode.classList && topNode.classList.contains('notes-doc-img')) {
+        editor.insertBefore(fig, topNode.nextSibling);
+      } else {
+        // 常规段落块：按光标拆分前半段与后半段
+        const afterRange = doc.createRange();
+        afterRange.setStart(range.startContainer, range.startOffset);
+        afterRange.setEnd(topNode, topNode.childNodes.length);
+        const afterFrag = afterRange.extractContents();
+        const afterText = (afterFrag.textContent || '').replace(/[\u200B]/g, '');
+
+        const topEmpty = isLineBlockEmpty(topNode);
+        if (topEmpty) {
+          editor.replaceChild(fig, topNode);
+        } else {
+          editor.insertBefore(fig, topNode.nextSibling);
+        }
+        if (afterText.length > 0) {
+          afterLine = createDocLineEl(afterText);
+          editor.insertBefore(afterLine, fig.nextSibling);
+        }
+      }
+    }
+
+    // 确保图片下方紧跟可编辑行，并把光标落到图片下方
+    if (!afterLine) {
+      const next = fig.nextElementSibling;
+      if (next && !next.classList.contains('notes-doc-img')) {
+        afterLine = next;
+      } else {
+        afterLine = createDocLineEl('');
+        editor.insertBefore(afterLine, fig.nextSibling);
+      }
+    }
+
+    updateEditorEmptyClass(editor);
+    try { editor.focus({ preventScroll: true }); } catch (e) { editor.focus(); }
+    placeCaretAtStart(afterLine);
+    return fig;
+  }
+
+  /** 在 #notesRichEditor 中以纯文本插入粘贴的文字（剔除外部 HTML 样式） */
+  function insertPlainTextAtCaret(editor, text) {
+    const clean = String(text || '').replace(/\r\n?/g, '\n');
+    if (!clean) return;
+    const lines = clean.split('\n');
+    const sel = root.getSelection && root.getSelection();
+    if (!sel || sel.rangeCount === 0) return;
+    const range = sel.getRangeAt(0);
+    if (!editor.contains(range.commonAncestorContainer)) return;
+    range.deleteContents();
+
+    if (lines.length === 1) {
+      const tn = doc.createTextNode(lines[0]);
+      range.insertNode(tn);
+      range.setStartAfter(tn);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } else {
+      const topNode = findTopLevelChild(editor, range.startContainer);
+      if (topNode && topNode.nodeType === 1 && !topNode.classList.contains('notes-doc-img')) {
+        const afterRange = doc.createRange();
+        afterRange.setStart(range.startContainer, range.startOffset);
+        afterRange.setEnd(topNode, topNode.childNodes.length);
+        const afterFrag = afterRange.extractContents();
+        const tailText = (afterFrag.textContent || '').replace(/[\u200B]/g, '');
+
+        const firstTn = doc.createTextNode(lines[0]);
+        range.insertNode(firstTn);
+        let anchor = topNode;
+        for (let i = 1; i < lines.length; i++) {
+          const lineText = (i === lines.length - 1) ? (lines[i] + tailText) : lines[i];
+          const nextEl = createDocLineEl(lineText);
+          editor.insertBefore(nextEl, anchor.nextSibling);
+          anchor = nextEl;
+        }
+        placeCaretAtEnd(anchor);
+      } else {
+        let lastEl = null;
+        lines.forEach((ln) => {
+          const el = createDocLineEl(ln);
+          editor.appendChild(el);
+          lastEl = el;
+        });
+        if (lastEl) placeCaretAtEnd(lastEl);
+      }
+    }
+    updateEditorEmptyClass(editor);
+    saveCurrentSelection();
+  }
+
+  function isCaretAtBlockStart(block, range) {
+    if (!block || !range || !range.collapsed) return false;
+    const probe = doc.createRange();
+    probe.setStart(block, 0);
+    probe.setEnd(range.startContainer, range.startOffset);
+    return (probe.toString() || '').replace(/[\u200B]/g, '').length === 0;
+  }
+
+  function isCaretAtBlockEnd(block, range) {
+    if (!block || !range || !range.collapsed) return false;
+    const probe = doc.createRange();
+    probe.setStart(range.endContainer, range.endOffset);
+    probe.setEnd(block, block.childNodes.length);
+    return (probe.toString() || '').replace(/[\u200B]/g, '').length === 0;
+  }
+
   /* ================= 业务逻辑 ================= */
   function getNote(id) {
     return state.notes.find((n) => n.id === id) || null;
@@ -445,6 +857,19 @@
     return null;
   }
 
+  function syncNoteFromEditorDOM(note, pruneImages) {
+    if (!doc || !note || state.mode !== 'edit') return false;
+    const editor = doc.getElementById('notesRichEditor');
+    if (!editor || editor.getAttribute('data-note-id') !== note.id) return false;
+    const ser = serializeEditor(editor, note);
+    note.content = ser.content;
+    if (pruneImages) {
+      note.images = (note.images || []).filter((img) => ser.usedIds.has(img.id));
+    }
+    updateEditorEmptyClass(editor);
+    return true;
+  }
+
   function flushPendingSave() {
     if (state.saveTimer) {
       clearTimeout(state.saveTimer);
@@ -453,7 +878,10 @@
     if (state.dirtyId) {
       const n = getNote(state.dirtyId);
       state.dirtyId = null;
-      if (n) dbPut(n);
+      if (n) {
+        syncNoteFromEditorDOM(n, true);
+        dbPut(n);
+      }
     }
   }
 
@@ -463,6 +891,23 @@
     if (!el) return;
     el.className = 'notes-save-state' + (status === 'saving' ? ' saving' : (status === 'saved' ? ' saved' : ''));
     el.textContent = status === 'saving' ? '保存中…' : (status === 'saved' ? '已自动保存' : '');
+  }
+
+  function updateNoteCardMetaInPlace(note) {
+    if (!doc || !note) return;
+    const titleEl = doc.querySelector('[data-note-card-title="' + note.id + '"]');
+    if (titleEl) titleEl.textContent = note.title.trim() || '未命名笔记';
+    const timeEl = doc.querySelector('[data-note-card-time="' + note.id + '"]');
+    if (timeEl) timeEl.textContent = formatTime(note.updatedAt);
+    const imgEl = doc.querySelector('[data-note-card-imgs="' + note.id + '"]');
+    if (imgEl) {
+      if (note.images.length) {
+        imgEl.hidden = false;
+        imgEl.innerHTML = ICONS.image + note.images.length;
+      } else {
+        imgEl.hidden = true;
+      }
+    }
   }
 
   function scheduleSave(note) {
@@ -477,18 +922,11 @@
       state.dirtyId = null;
       const target = getNote(targetId);
       if (!target) return;
+      syncNoteFromEditorDOM(target, true);
       await dbPut(target);
       updateSaveIndicator('saved');
       updateNoteCardMetaInPlace(target);
     }, 240);
-  }
-
-  function updateNoteCardMetaInPlace(note) {
-    if (!doc || !note) return;
-    const titleEl = doc.querySelector('[data-note-card-title="' + note.id + '"]');
-    if (titleEl) titleEl.textContent = note.title.trim() || '未命名笔记';
-    const timeEl = doc.querySelector('[data-note-card-time="' + note.id + '"]');
-    if (timeEl) timeEl.textContent = formatTime(note.updatedAt);
   }
 
   async function createNote(preset) {
@@ -508,6 +946,8 @@
     await dbPut(note);
     state.selectedId = note.id;
     state.mode = 'edit';
+    state.savedRange = null;
+    state.savedRangeNoteId = null;
     state.saveStatus = 'saved';
     if (!preset.silent) {
       hooks.onUpdate({ keepScroll: true });
@@ -515,8 +955,8 @@
         const inp = doc && doc.getElementById('notesTitleInput');
         if (inp && !preset.title) inp.focus();
         else {
-          const ta = doc && doc.getElementById('notesContentInput');
-          if (ta) ta.focus();
+          const ed = doc && doc.getElementById('notesRichEditor');
+          if (ed) { ed.focus(); placeCaretAtEnd(ed); }
         }
       });
     }
@@ -537,52 +977,22 @@
     if (state.selectedId === id) {
       const rest = filteredNotes();
       state.selectedId = rest.length ? rest[0].id : (state.notes.length ? state.notes[0].id : null);
+      state.savedRange = null;
+      state.savedRangeNoteId = null;
     }
     hooks.toast('已删除笔记');
     hooks.onUpdate({ keepScroll: true });
   }
 
-  /* ================= 串行图片入库队列（防连续粘贴吞图 + 光标原位插入） ================= */
-  function captureTextareaContext() {
-    const ta = doc && doc.getElementById('notesContentInput');
-    if (!ta) return { focused: false, start: null, end: null, scrollTop: 0 };
-    const focused = doc.activeElement === ta;
-    return {
-      focused: focused,
-      start: typeof ta.selectionStart === 'number' ? ta.selectionStart : ta.value.length,
-      end: typeof ta.selectionEnd === 'number' ? ta.selectionEnd : ta.value.length,
-      scrollTop: ta.scrollTop || 0
-    };
-  }
-
-  function insertMarkerIntoContent(content, marker, posStart, posEnd) {
-    const text = String(content || '');
-    const start = posStart != null ? Math.max(0, Math.min(text.length, posStart)) : text.length;
-    const end = posEnd != null ? Math.max(start, Math.min(text.length, posEnd)) : start;
-    const before = text.slice(0, start);
-    const after = text.slice(end);
-    const lead = before.length === 0 ? '' : (before.endsWith('\n') ? '' : '\n');
-    const trail = after.length === 0 ? '\n' : (after.startsWith('\n') ? '' : '\n');
-    const inserted = lead + marker + trail;
-    return {
-      text: before + inserted + after,
-      caret: before.length + inserted.length
-    };
-  }
-
+  /* ================= 串行图片入库队列（Word 原位 DOM 插入，不闪烁不吞图） ================= */
   function enqueueImages(fileList, opts) {
     const files = Array.from(fileList || []).filter(Boolean);
     if (!files.length) return;
     opts = opts || {};
-    const ctx = captureTextareaContext();
+    saveCurrentSelection();
     state.uploadQueue.push({
       files: files,
-      allowUnknownType: !!opts.allowUnknownType,
-      sourceLabel: opts.sourceLabel || '图片',
-      restoreFocus: ctx.focused,
-      selStart: ctx.focused ? ctx.start : null,
-      selEnd: ctx.focused ? ctx.end : null,
-      scrollTop: ctx.scrollTop
+      allowUnknownType: !!opts.allowUnknownType
     });
     drainUploadQueue();
   }
@@ -591,13 +1001,12 @@
     if (state.processingQueue) return;
     state.processingQueue = true;
     state.uploading = true;
+    updateSaveIndicator('saving');
+
     let totalAdded = 0;
     let lastError = '';
-    let finalCaret = null;
-    let shouldRestoreFocus = false;
-    let savedScrollTop = 0;
-    let syncedLiveNoteId = null;
-    const pageScrollY = typeof root.scrollY === 'number' ? root.scrollY : 0;
+    let needsFullRender = false;
+    let focusEndAfterRender = false;
 
     try {
       while (state.uploadQueue.length) {
@@ -606,70 +1015,63 @@
         let note = currentNote();
         if (!note) {
           note = await createNote({ title: '截图笔记', silent: true });
-        }
-        // 仅在首次处理该笔记时同步输入框里尚未防抖落盘的正文，避免连续队列任务被旧 DOM 覆盖
-        const liveTa = doc && doc.getElementById('notesContentInput');
-        if (liveTa && state.mode === 'edit' && syncedLiveNoteId !== note.id) {
-          note.content = liveTa.value;
-          syncedLiveNoteId = note.id;
+          needsFullRender = true;
+          focusEndAfterRender = true;
         }
 
-        let curStart = finalCaret != null ? finalCaret : job.selStart;
-        let curEnd = finalCaret != null ? finalCaret : job.selEnd;
-        if (job.restoreFocus) {
-          shouldRestoreFocus = true;
-          savedScrollTop = job.scrollTop;
-        }
+        const editor = (!needsFullRender && state.mode === 'edit') ? (doc && doc.getElementById('notesRichEditor')) : null;
+        const canMutateDOM = !!(editor && editor.getAttribute('data-note-id') === note.id);
 
         let jobAdded = 0;
         for (const file of job.files) {
           try {
             const img = await compressImageFile(file, { allowUnknownType: job.allowUnknownType });
             note.images.push(img);
-            const idxNum = note.images.length;
-            const marker = '![截图 ' + idxNum + '](note-img:' + img.id + ')';
-            const res = insertMarkerIntoContent(note.content, marker, curStart, curEnd);
-            note.content = res.text;
-            curStart = res.caret;
-            curEnd = res.caret;
-            finalCaret = res.caret;
+            const alt = '截图 ' + note.images.length;
+
+            if (canMutateDOM) {
+              insertFigureAtCaret(editor, note.id, img, alt);
+            } else {
+              // 空态新建或预览态粘贴：按先后顺序追加在文末
+              const marker = '![' + alt + '](note-img:' + img.id + ')';
+              note.content = note.content
+                ? (note.content.replace(/\n+$/, '') + '\n' + marker)
+                : marker;
+              needsFullRender = true;
+            }
             totalAdded++;
             jobAdded++;
           } catch (err) {
             lastError = (err && err.message) ? err.message : '图片处理失败';
           }
         }
+
         if (jobAdded > 0) {
-          if (liveTa && state.mode === 'edit') liveTa.value = note.content;
+          if (canMutateDOM) syncNoteFromEditorDOM(note, false);
           note.updatedAt = Date.now();
           await dbPut(note);
-          state.saveStatus = 'saved';
+          updateSaveIndicator('saved');
+          updateNoteCardMetaInPlace(note);
         }
       }
     } finally {
       state.uploading = false;
       state.processingQueue = false;
       if (totalAdded > 0) {
-        hooks.toast('已插入 ' + totalAdded + ' 张截图（已自动压缩）');
+        hooks.toast('已插入 ' + totalAdded + ' 张图片');
       } else if (lastError) {
+        updateSaveIndicator('');
         hooks.toast(lastError);
       }
-      hooks.onUpdate({ keepScroll: true });
-      requestAnimationFrame(() => {
-        if (shouldRestoreFocus && state.mode === 'edit') {
-          const ta = doc && doc.getElementById('notesContentInput');
-          if (ta) {
-            try { ta.focus({ preventScroll: true }); } catch (e) { ta.focus(); }
-            if (finalCaret != null && typeof ta.setSelectionRange === 'function') {
-              ta.setSelectionRange(finalCaret, finalCaret);
-            }
-            ta.scrollTop = savedScrollTop;
-          }
+      if (needsFullRender) {
+        hooks.onUpdate({ keepScroll: true });
+        if (focusEndAfterRender) {
+          requestAnimationFrame(() => {
+            const ed = doc && doc.getElementById('notesRichEditor');
+            if (ed) { ed.focus(); placeCaretAtEnd(ed); }
+          });
         }
-        if (typeof root.scrollTo === 'function') {
-          try { root.scrollTo(0, pageScrollY); } catch (e) { /* ignore */ }
-        }
-      });
+      }
     }
   }
 
@@ -677,7 +1079,7 @@
     opts = opts || {};
     const res = await readImagesFromClipboardAPI();
     if (res.ok && res.files.length) {
-      enqueueImages(res.files, { allowUnknownType: true, sourceLabel: '剪贴板截图' });
+      enqueueImages(res.files, { allowUnknownType: true });
       return true;
     }
     if (!opts.silentOnEmpty) {
@@ -692,28 +1094,45 @@
     return false;
   }
 
-  async function removeImageFromCurrent(imgId) {
+  async function removeDocImage(imgId, figureEl) {
     const note = currentNote();
-    if (!note) return;
-    const liveTa = doc && doc.getElementById('notesContentInput');
-    if (liveTa && state.mode === 'edit') note.content = liveTa.value;
-    note.images = note.images.filter((img) => img.id !== imgId);
-    // 清理正文内对应引用标记，避免残留死链
-    const escapedId = imgId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    note.content = note.content
-      .replace(new RegExp('\\n?!\\[[^\\]]*\\]\\(note-img:' + escapedId + '\\)\\n?', 'g'), '\n')
-      .replace(/\n{3,}/g, '\n\n')
-      .replace(/^\n+|\n+$/g, '');
+    if (!note || !imgId) return;
+    const editor = doc && doc.getElementById('notesRichEditor');
+    const fig = figureEl || (editor && editor.querySelector('.notes-doc-img[data-img-id="' + imgId + '"]'));
+
+    if (fig && fig.parentNode) {
+      const nextLine = fig.nextElementSibling;
+      const prevLine = fig.previousElementSibling;
+      fig.parentNode.removeChild(fig);
+      if (editor && !editor.children.length) {
+        editor.appendChild(createDocLineEl(''));
+      }
+      if (nextLine && !nextLine.classList.contains('notes-doc-img')) placeCaretAtStart(nextLine);
+      else if (prevLine && !prevLine.classList.contains('notes-doc-img')) placeCaretAtEnd(prevLine);
+      else if (editor) placeCaretAtEnd(editor);
+      syncNoteFromEditorDOM(note, true);
+    } else {
+      note.images = (note.images || []).filter((img) => img.id !== imgId);
+      const escapedId = imgId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      note.content = note.content
+        .replace(new RegExp('\\n?!\\[[^\\]]*\\]\\(note-img:' + escapedId + '\\)\\n?', 'g'), '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .replace(/^\n+|\n+$/g, '');
+    }
+
     note.updatedAt = Date.now();
     await dbPut(note);
-    state.saveStatus = 'saved';
-    hooks.toast('已移除图片');
-    hooks.onUpdate({ keepScroll: true });
+    updateSaveIndicator('saved');
+    updateNoteCardMetaInPlace(note);
+    hooks.toast('已删除图片');
+    if (state.mode === 'preview') hooks.onUpdate({ keepScroll: true });
   }
 
   /* ================= 导出 / 导入笔记包 ================= */
   function exportNotesBundle() {
     flushPendingSave();
+    const cur = currentNote();
+    if (cur) syncNoteFromEditorDOM(cur, true);
     if (!state.notes.length) {
       hooks.toast('当前还没有可导出的笔记');
       return;
@@ -833,39 +1252,52 @@
       if (!seg) return '';
       return mathApi && mathApi.richText ? mathApi.richText(seg) : esc(seg).replace(/\n/g, '<br>');
     };
-    const text = String(note.content || '');
+    const text = String(note.content || '').replace(/\r\n?/g, '\n');
     const imgMap = Object.fromEntries((note.images || []).map((img) => [img.id, img]));
     const referenced = new Set();
 
     let html = '';
     let last = 0;
     let m;
+    let hadPrevImg = false;
     INLINE_IMG_RE.lastIndex = 0;
     while ((m = INLINE_IMG_RE.exec(text))) {
-      const before = text.slice(last, m.index).replace(/\n+$/, '');
+      let before = text.slice(last, m.index);
+      if (hadPrevImg && before.startsWith('\n')) before = before.slice(1);
+      if (before.endsWith('\n')) before = before.slice(0, -1);
       if (before) html += '<div class="notes-preview-seg">' + renderSeg(before) + '</div>';
-      const alt = (m[1] || '').trim() || '笔记截图';
-      const imgId = m[2];
-      const img = imgMap[imgId];
+      const alt = (m[1] || '').trim() || '截图';
+      const img = imgMap[m[2]];
       if (img) {
         referenced.add(img.id);
         html += '<figure class="notes-inline-fig">' +
           '<button class="notes-inline-img-btn" type="button" data-notes-action="lightbox" data-img-id="' + attr(img.id) + '" aria-label="点击放大查看">' +
             '<img src="' + attr(img.dataUrl) + '" alt="' + attr(alt) + '">' +
           '</button>' +
-          '<figcaption><span>' + esc(alt) + '</span><span>' + esc(formatBytes(img.size)) + ' · 点击放大</span></figcaption>' +
         '</figure>';
+        hadPrevImg = true;
       }
       last = m.index + m[0].length;
     }
-    const tail = text.slice(last).replace(/^\n+/, '');
+    let tail = text.slice(last);
+    if (hadPrevImg && tail.startsWith('\n')) tail = tail.slice(1);
     if (tail) html += '<div class="notes-preview-seg">' + renderSeg(tail) + '</div>';
 
-    if (!html && (!note.images || !note.images.length)) {
-      html = '<p class="muted">（正文为空，切换到「编辑」写下内容，或直接按 Ctrl+V 粘贴截图）</p>';
+    // 兼容历史旧笔记中未在正文引用的图片，按顺序补在末尾
+    (note.images || []).forEach((img, idx) => {
+      if (!referenced.has(img.id)) {
+        html += '<figure class="notes-inline-fig">' +
+          '<button class="notes-inline-img-btn" type="button" data-notes-action="lightbox" data-img-id="' + attr(img.id) + '" aria-label="点击放大查看">' +
+            '<img src="' + attr(img.dataUrl) + '" alt="截图 ' + (idx + 1) + '">' +
+          '</button>' +
+        '</figure>';
+      }
+    });
+
+    if (!html) {
+      html = '<p class="muted">（正文为空，切换到「编辑」输入文字或直接按 Ctrl+V 粘贴截图）</p>';
     }
-    const unreferenced = (note.images || []).filter((img) => !referenced.has(img.id));
-    return { bodyHtml: html, unreferenced: unreferenced };
+    return html;
   }
 
   /* ================= 视图 HTML 渲染 ================= */
@@ -883,36 +1315,21 @@
     return list.map((n) => {
       const active = n.id === activeId;
       const tagText = n.questionId ? (n.questionId + ' · ' + chapterLabel(n.chapter)) : chapterLabel(n.chapter);
-      const imgBadge = n.images.length ? '<span class="notes-card-imgs">' + ICONS.image + n.images.length + '</span>' : '';
+      const imgCount = (n.images || []).length;
       return '<button class="notes-list-item' + (active ? ' active' : '') + '" type="button" data-notes-action="select" data-id="' + attr(n.id) + '">' +
         '<strong class="notes-card-title" data-note-card-title="' + attr(n.id) + '">' + esc(n.title.trim() || '未命名笔记') + '</strong>' +
-        '<div class="notes-card-meta"><span class="notes-card-tag">' + esc(tagText) + '</span>' + imgBadge +
+        '<div class="notes-card-meta"><span class="notes-card-tag">' + esc(tagText) + '</span>' +
+        '<span class="notes-card-imgs" data-note-card-imgs="' + attr(n.id) + '"' + (imgCount ? '' : ' hidden') + '>' + (imgCount ? ICONS.image + imgCount : '') + '</span>' +
         '<span class="notes-card-time" data-note-card-time="' + attr(n.id) + '">' + esc(formatTime(n.updatedAt)) + '</span></div>' +
       '</button>';
     }).join('');
-  }
-
-  function galleryHTML(images, editable) {
-    if (!images || !images.length) return '';
-    return '<div class="' + (editable ? 'notes-gallery' : 'notes-preview-gallery') + '">' +
-      images.map((img, i) =>
-        '<div class="notes-img-card">' +
-          '<button class="notes-img-trigger" type="button" data-notes-action="lightbox" data-img-id="' + attr(img.id) + '" aria-label="点击查看大图">' +
-            '<img src="' + attr(img.dataUrl) + '" alt="' + attr(img.name) + '">' +
-          '</button>' +
-          '<div class="notes-img-meta"><span>#' + (i + 1) + ' · ' + esc(formatBytes(img.size)) + '</span>' +
-            (editable ? '<button class="notes-img-del" type="button" data-notes-action="remove-image" data-img-id="' + attr(img.id) + '" aria-label="删除图片">' + ICONS.close + '</button>' : '') +
-          '</div>' +
-        '</div>'
-      ).join('') +
-    '</div>';
   }
 
   function editorPaneHTML(note) {
     if (!note) {
       return '<div class="panel notes-empty-pane" id="notesEditorPane">' +
         '<h2>开始记录你的第一条图形学笔记</h2>' +
-        '<p>支持随时按 <strong>Ctrl+V</strong> 直接粘贴截图（Win+Shift+S / 微信 / QQ / 网页复制图片），也支持 <code>$...$</code>、<code>$$...$$</code> 数学公式预览与题目关联。</p>' +
+        '<p>像 Word 文档一样自由图文混排，随时按 <strong>Ctrl+V</strong> 在光标处粘贴截图，支持 <code>$...$</code>、<code>$$...$$</code> 数学公式预览与题目关联。</p>' +
         '<div class="notes-empty-actions">' +
           '<button class="btn btn-primary btn-lg" type="button" data-notes-action="new">' + ICONS.plus + '新建第一条笔记</button>' +
           '<button class="btn btn-teal btn-lg" type="button" data-notes-action="paste-clipboard">' + ICONS.clipboard + '粘贴截图新建</button>' +
@@ -932,14 +1349,15 @@
         '<button class="notes-mode-btn' + (isPreview ? ' active' : '') + '" type="button" data-notes-action="mode" data-mode="preview">' + ICONS.eye + '预览</button>' +
       '</div>' +
       '<div class="notes-bar-right">' +
-        '<button class="btn btn-soft btn-sm notes-paste-btn" type="button" data-notes-action="paste-clipboard" title="从剪贴板读取截图并插入">' + ICONS.clipboard + '粘贴截图</button>' +
+        '<button class="btn btn-soft btn-sm" type="button" data-notes-action="pick-images">' + ICONS.image + '插入图片</button>' +
+        '<button class="btn btn-teal btn-sm" type="button" data-notes-action="paste-clipboard">' + ICONS.clipboard + '粘贴截图</button>' +
         '<span id="notesSaveState" class="notes-save-state' + (state.saveStatus ? ' ' + state.saveStatus : '') + '">' + esc(saveText) + '</span>' +
         '<button class="btn btn-ghost btn-sm notes-del-btn" type="button" data-notes-action="delete" data-id="' + attr(note.id) + '">' + ICONS.trash + '删除</button>' +
       '</div>' +
-    '</div>';
+    '</div>' +
+    '<input type="file" id="notesImageInput" accept="image/*" multiple hidden>';
 
     if (isPreview) {
-      const rendered = renderPreviewHTML(note);
       return '<div class="panel notes-editor-pane" id="notesEditorPane">' + topBar +
         '<article class="notes-preview">' +
           '<div class="notes-preview-meta">' +
@@ -947,8 +1365,7 @@
             (linkedQ ? '<button class="notes-q-link" type="button" data-notes-action="goto-question" data-qid="' + attr(linkedQ.id) + '">' + esc(linkedQ.id + ' · ' + linkedQ.title) + ICONS.arrowUpRight + '</button>' : '') +
           '</div>' +
           '<h2 class="notes-preview-title">' + esc(note.title.trim() || '未命名笔记') + '</h2>' +
-          '<div class="notes-preview-body">' + rendered.bodyHtml + '</div>' +
-          galleryHTML(rendered.unreferenced, false) +
+          '<div class="notes-preview-body">' + renderPreviewHTML(note) + '</div>' +
         '</article>' +
       '</div>';
     }
@@ -957,6 +1374,7 @@
       chapters.map((c) => '<option value="' + attr(c.id) + '"' + (note.chapter === c.id ? ' selected' : '') + '>' + esc(c.label + ' · ' + c.title) + '</option>').join('');
     const qOpts = '<option value="">不关联题目</option>' +
       questions.map((q) => '<option value="' + attr(q.id) + '"' + (note.questionId === q.id ? ' selected' : '') + '>' + esc(q.id + ' · ' + q.title) + '</option>').join('');
+    const isEmpty = !(note.content && note.content.trim()) && !(note.images && note.images.length);
 
     return '<div class="panel notes-editor-pane" id="notesEditorPane">' + topBar +
       '<div class="notes-editor-body">' +
@@ -966,17 +1384,9 @@
           '<div class="field"><label for="notesQuestionSelect">关联题目</label><select id="notesQuestionSelect" data-notes-field="questionId">' + qOpts + '</select></div>' +
           (linkedQ ? '<button class="btn btn-soft btn-sm notes-goto-btn" type="button" data-notes-action="goto-question" data-qid="' + attr(linkedQ.id) + '">查看原题' + ICONS.arrowUpRight + '</button>' : '') +
         '</div>' +
-        '<textarea id="notesContentInput" class="notes-textarea" data-notes-field="content" placeholder="支持直接 Ctrl+V 粘贴截图（自动插入光标处，预览态原位显示），也支持 $...$ 行内公式与 $$...$$ 块级公式…" aria-label="笔记正文">' + esc(note.content) + '</textarea>' +
-        galleryHTML(note.images, true) +
-        '<div class="notes-upload-zone" id="notesDropzone" role="button" tabindex="0" data-notes-action="pick-images">' +
-          '<span class="notes-upload-icon">' + ICONS.upload + '</span>' +
-          '<div class="notes-upload-copy"><strong>' + (state.uploading ? '正在压缩并插入截图…' : '支持直接 Ctrl+V 粘贴截图、拖拽图片或点此选图') + '</strong><span>自动压缩（长边 ≤ 1400px），预览模式原位图文混排、点击大图放大</span></div>' +
-          '<div class="notes-upload-actions">' +
-            '<button class="btn btn-teal btn-sm" type="button" data-notes-action="paste-clipboard" tabindex="-1">' + ICONS.clipboard + '粘贴截图</button>' +
-            '<button class="btn btn-soft btn-sm" type="button" data-notes-action="pick-images" tabindex="-1">' + ICONS.image + '选择图片</button>' +
-          '</div>' +
+        '<div id="notesRichEditor" class="notes-rich-editor' + (isEmpty ? ' is-empty' : '') + '" contenteditable="true" spellcheck="false" role="textbox" aria-multiline="true" aria-label="笔记正文" data-note-id="' + attr(note.id) + '" data-placeholder="像 Word 文档一样直接打字，按 Ctrl+V 直接在光标处贴截图，也可拖拽图片或点击上方「插入图片」；支持 $...$ 与 $$...$$ 公式…">' +
+          buildEditorHTML(note) +
         '</div>' +
-        '<input type="file" id="notesImageInput" accept="image/*" multiple hidden>' +
       '</div>' +
     '</div>';
   }
@@ -997,7 +1407,7 @@
 
     return '<div class="page-enter">' +
       '<div class="page-head"><div><div class="eyebrow"><span class="dot"></span>学习笔记</div><h1>图形学笔记本</h1>' +
-      '<p>笔记与图片保存在当前设备浏览器本地（不同用户/设备互不干扰），支持直接 Ctrl+V 粘贴截图，可通过导出/导入同步。</p></div>' +
+      '<p>笔记与图片保存在当前设备浏览器本地（不同用户/设备互不干扰），可像文档一样图文混排并随时导出备份。</p></div>' +
       '<div class="page-head-actions">' + actions + '</div></div>' +
       '<div class="notes-layout">' +
         '<aside class="panel notes-sidebar">' +
@@ -1012,40 +1422,24 @@
     '</div>';
   }
 
-  /* ================= 全局事件绑定（含捕获阶段全状态 Ctrl+V） ================= */
-  function extractClipboardImages(clipboardData) {
-    if (!clipboardData) return [];
-    const files = [];
-    // 1. 优先从 items 提取（覆盖 image/* 与部分 Windows 工具空 MIME 的 file 项）
-    const items = clipboardData.items ? Array.from(clipboardData.items) : [];
-    for (const item of items) {
-      if (!item || item.kind !== 'file') continue;
-      const t = String(item.type || '');
-      if (/^image\//i.test(t) || !t) {
-        const f = item.getAsFile();
-        if (f && (f.size > 0 || /^image\//i.test(f.type || ''))) files.push(f);
-      }
-    }
-    // 2. 兜底从 files 提取（仅在 items 未取到时，避免双份重复）
-    if (!files.length && clipboardData.files && clipboardData.files.length) {
-      for (const f of Array.from(clipboardData.files)) {
-        if (!f) continue;
-        const t = String(f.type || '');
-        const n = String(f.name || '');
-        if (/^image\//i.test(t) || !t || /\.(png|jpe?g|jfif|webp|gif|bmp)$/i.test(n)) files.push(f);
-      }
-    }
-    // 3. 兜底从 text/html 提取 <img src="data:image/...">
-    if (!files.length && typeof clipboardData.getData === 'function') {
-      const html = clipboardData.getData('text/html') || '';
-      if (html) extractImagesFromHtml(html).forEach((b) => files.push(b));
-    }
-    return files;
-  }
-
+  /* ================= 事件绑定 ================= */
   function bindEvents() {
     if (!doc || bindEvents._done) return;
     bindEvents._done = true;
+
+    // 实时追踪编辑器内光标选区，保证点顶栏「插入图片」「粘贴截图」也能精准插回上次光标位置
+    doc.addEventListener('selectionchange', () => {
+      if (hooks.isActiveView() && state.mode === 'edit') saveCurrentSelection();
+    });
+    doc.addEventListener('keyup', (e) => {
+      if (e.target && e.target.id === 'notesRichEditor') saveCurrentSelection();
+    }, true);
+    doc.addEventListener('mouseup', (e) => {
+      if (e.target && e.target.closest && e.target.closest('#notesRichEditor')) saveCurrentSelection();
+    }, true);
+    doc.addEventListener('blur', (e) => {
+      if (e.target && e.target.id === 'notesRichEditor') saveCurrentSelection();
+    }, true);
 
     doc.addEventListener('click', (event) => {
       const lbEl = event.target.closest('[data-notes-lb="close"]');
@@ -1061,11 +1455,15 @@
         case 'select': {
           flushPendingSave();
           state.selectedId = el.dataset.id || null;
+          state.savedRange = null;
+          state.savedRangeNoteId = null;
           state.saveStatus = '';
           hooks.onUpdate({ keepScroll: true });
           return;
         }
         case 'mode': {
+          const cur = currentNote();
+          if (cur && state.mode === 'edit') syncNoteFromEditorDOM(cur, true);
           flushPendingSave();
           state.mode = el.dataset.mode === 'preview' ? 'preview' : 'edit';
           hooks.onUpdate({ keepScroll: true });
@@ -1073,6 +1471,7 @@
         }
         case 'delete': removeNote(el.dataset.id); return;
         case 'filter-chapter': {
+          flushPendingSave();
           state.filterChapter = el.dataset.chapter || 'all';
           const list = filteredNotes();
           if (list.length && !list.some((n) => n.id === state.selectedId)) state.selectedId = list[0].id;
@@ -1081,6 +1480,7 @@
         }
         case 'pick-images': {
           event.stopPropagation();
+          saveCurrentSelection();
           const inp = doc.getElementById('notesImageInput');
           if (inp) inp.click();
           return;
@@ -1088,22 +1488,27 @@
         case 'paste-clipboard': {
           event.preventDefault();
           event.stopPropagation();
+          saveCurrentSelection();
           pasteFromClipboardAPI({ silentOnEmpty: false });
           return;
         }
-        case 'remove-image': {
+        case 'remove-doc-img': {
           event.preventDefault();
           event.stopPropagation();
-          removeImageFromCurrent(el.dataset.imgId);
+          removeDocImage(el.dataset.imgId, el.closest('.notes-doc-img'));
           return;
         }
         case 'lightbox': {
+          event.preventDefault();
+          event.stopPropagation();
           const note = currentNote();
-          const img = note && note.images.find((it) => it.id === el.dataset.imgId);
+          const img = note && (note.images || []).find((it) => it.id === el.dataset.imgId);
           if (img) openLightbox(img.dataUrl, img.name, img.size);
           return;
         }
         case 'goto-question': {
+          const cur = currentNote();
+          if (cur && state.mode === 'edit') syncNoteFromEditorDOM(cur, true);
           flushPendingSave();
           if (el.dataset.qid) hooks.openQuestion(el.dataset.qid);
           return;
@@ -1120,17 +1525,26 @@
 
     doc.addEventListener('input', (event) => {
       const el = event.target;
-      if (!el || !el.matches) return;
-      if (el.matches('[data-notes-search]')) {
+      if (!el) return;
+      if (el.matches && el.matches('[data-notes-search]')) {
         state.search = el.value;
         const body = doc.getElementById('notesListBody');
         if (body) body.innerHTML = noteListItemsHTML(filteredNotes(), state.selectedId);
         return;
       }
-      if (el.matches('[data-notes-field="title"]') || el.matches('[data-notes-field="content"]')) {
+      if (el.matches && el.matches('[data-notes-field="title"]')) {
         const note = currentNote();
         if (!note) return;
-        note[el.dataset.notesField] = el.value;
+        note.title = el.value;
+        updateNoteCardMetaInPlace(note);
+        scheduleSave(note);
+        return;
+      }
+      if (el.id === 'notesRichEditor') {
+        const note = currentNote();
+        if (!note) return;
+        syncNoteFromEditorDOM(note, false);
+        saveCurrentSelection();
         updateNoteCardMetaInPlace(note);
         scheduleSave(note);
       }
@@ -1142,7 +1556,7 @@
       if (el.id === 'notesImageInput') {
         const files = Array.from(el.files || []);
         el.value = '';
-        if (files.length) enqueueImages(files, { allowUnknownType: false, sourceLabel: '选择图片' });
+        if (files.length) enqueueImages(files, { allowUnknownType: false });
         return;
       }
       if (el.id === 'notesImportInput') {
@@ -1154,6 +1568,7 @@
       if (el.matches && (el.matches('[data-notes-field="chapter"]') || el.matches('[data-notes-field="questionId"]'))) {
         const note = currentNote();
         if (!note) return;
+        syncNoteFromEditorDOM(note, true);
         const field = el.dataset.notesField;
         note[field] = el.value;
         if (field === 'questionId' && el.value) {
@@ -1168,7 +1583,10 @@
       }
     });
 
-    // window 捕获阶段监听 paste：空状态、编辑态、预览态、光标在不在输入框内全部生效！
+    // window 捕获阶段监听 paste：
+    // 1) 剪贴板含图片 → 无论空态/编辑态/预览态直接原位插图；
+    // 2) 在 #notesRichEditor 中粘贴纯文字 → 清洗外部 HTML 样式、仅插入纯文本；
+    // 3) 搜索框/标题框粘贴纯文字 → 完全放行原生行为。
     const targetWin = root.addEventListener ? root : doc;
     targetWin.addEventListener('paste', (event) => {
       if (!hooks.isActiveView()) return;
@@ -1180,32 +1598,82 @@
       const files = extractClipboardImages(data);
       if (files.length) {
         event.preventDefault();
-        enqueueImages(files, { allowUnknownType: true, sourceLabel: 'Ctrl+V 截图' });
+        enqueueImages(files, { allowUnknownType: true });
         return;
       }
-      // 仅当剪贴板没有纯文本（绝不干扰搜索框/标题框/正文粘贴文字）时，兜底调用 Async Clipboard API
+
       const plain = data && typeof data.getData === 'function' ? data.getData('text/plain') : '';
+      const active = doc.activeElement;
+      if (active && active.id === 'notesRichEditor') {
+        if (plain) {
+          event.preventDefault();
+          insertPlainTextAtCaret(active, plain);
+          const note = currentNote();
+          if (note) {
+            syncNoteFromEditorDOM(note, false);
+            scheduleSave(note);
+          }
+          return;
+        }
+      }
       if (!plain) {
         pasteFromClipboardAPI({ silentOnEmpty: true });
       }
     }, true);
 
-    // keydown 兜底：部分浏览器在焦点不在可编辑区时按 Ctrl+V 不触发 paste，延时 40ms 调 clipboard.read()
+    // keydown：灯箱 Esc、Word 式 Backspace/Delete 删除相邻图片块、非输入区 Ctrl+V 兜底
     targetWin.addEventListener('keydown', (event) => {
       if (state.lightbox.open && event.key === 'Escape') {
         event.preventDefault();
         closeLightbox();
         return;
       }
-      if ((event.key === 'Enter' || event.key === ' ') && event.target && event.target.id === 'notesDropzone') {
-        event.preventDefault();
-        const inp = doc.getElementById('notesImageInput');
-        if (inp) inp.click();
-        return;
-      }
       if (!hooks.isActiveView()) return;
       if (root.CGAIUI && root.CGAIUI.isOpen && root.CGAIUI.isOpen()) return;
       if (state.lightbox.open) return;
+
+      // Word 式删图：图片下方行首按 Backspace 或图片上方行尾按 Delete 直接删除该图片块
+      const editor = doc.getElementById('notesRichEditor');
+      if (editor && doc.activeElement === editor && (event.key === 'Backspace' || event.key === 'Delete')) {
+        const sel = root.getSelection && root.getSelection();
+        if (sel && sel.rangeCount > 0 && sel.isCollapsed) {
+          const range = sel.getRangeAt(0);
+          const topBlock = findTopLevelChild(editor, range.startContainer);
+          if (event.key === 'Backspace') {
+            if (range.startContainer === editor && range.startOffset > 0) {
+              const prev = editor.childNodes[range.startOffset - 1];
+              if (prev && prev.nodeType === 1 && prev.classList.contains('notes-doc-img')) {
+                event.preventDefault();
+                removeDocImage(prev.getAttribute('data-img-id'), prev);
+                return;
+              }
+            } else if (topBlock && topBlock.nodeType === 1 && isCaretAtBlockStart(topBlock, range)) {
+              const prev = topBlock.previousElementSibling;
+              if (prev && prev.classList.contains('notes-doc-img')) {
+                event.preventDefault();
+                removeDocImage(prev.getAttribute('data-img-id'), prev);
+                return;
+              }
+            }
+          } else if (event.key === 'Delete') {
+            if (range.startContainer === editor && range.startOffset < editor.childNodes.length) {
+              const next = editor.childNodes[range.startOffset];
+              if (next && next.nodeType === 1 && next.classList.contains('notes-doc-img')) {
+                event.preventDefault();
+                removeDocImage(next.getAttribute('data-img-id'), next);
+                return;
+              }
+            } else if (topBlock && topBlock.nodeType === 1 && isCaretAtBlockEnd(topBlock, range)) {
+              const next = topBlock.nextElementSibling;
+              if (next && next.classList.contains('notes-doc-img')) {
+                event.preventDefault();
+                removeDocImage(next.getAttribute('data-img-id'), next);
+                return;
+              }
+            }
+          }
+        }
+      }
 
       if ((event.ctrlKey || event.metaKey) && !event.altKey && String(event.key || '').toLowerCase() === 'v') {
         if (isEditableEl(doc.activeElement)) return;
@@ -1218,7 +1686,7 @@
       }
     }, true);
 
-    // 拖拽图片到编辑器/上传区（空状态/编辑/预览全支持）
+    // 拖拽图片到编辑器直接原位插入
     const hasFiles = (e) => e.dataTransfer && e.dataTransfer.types && Array.from(e.dataTransfer.types).includes('Files');
     doc.addEventListener('dragover', (e) => {
       if (!hooks.isActiveView() || !hasFiles(e)) return;
@@ -1239,12 +1707,18 @@
       const pane = doc.getElementById('notesEditorPane');
       if (pane) pane.classList.remove('is-dragover');
       const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []).filter(Boolean);
-      if (files.length) enqueueImages(files, { allowUnknownType: true, sourceLabel: '拖拽图片' });
+      if (files.length) enqueueImages(files, { allowUnknownType: true });
     });
 
     if (root.addEventListener) {
-      root.addEventListener('beforeunload', flushPendingSave);
+      root.addEventListener('beforeunload', () => {
+        const cur = currentNote();
+        if (cur && state.mode === 'edit') syncNoteFromEditorDOM(cur, true);
+        flushPendingSave();
+      });
       root.addEventListener('hashchange', () => {
+        const cur = currentNote();
+        if (cur && state.mode === 'edit') syncNoteFromEditorDOM(cur, true);
         flushPendingSave();
         closeLightbox();
       });
@@ -1284,6 +1758,8 @@
     compressImageFile: compressImageFile,
     pasteFromClipboardAPI: pasteFromClipboardAPI,
     extractImagesFromHtml: extractImagesFromHtml,
+    serializeEditor: serializeEditor,
+    buildEditorHTML: buildEditorHTML,
     getNotes: function () { return state.notes.slice(); },
     exportNotesBundle: exportNotesBundle
   };

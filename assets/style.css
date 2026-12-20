@@ -1150,51 +1150,41 @@ body.notes-lb-open { overflow: hidden; }
 .notes-title-input:focus { outline: none; border-bottom-color: var(--teal); }
 .notes-meta-controls { display: grid; grid-template-columns: minmax(180px, 0.85fr) minmax(220px, 1.15fr) auto; gap: 12px; align-items: end; }
 .notes-goto-btn { height: 42px; }
-.notes-textarea {
-  width: 100%; min-height: 250px; resize: vertical; padding: 16px 18px;
-  border: 1px solid var(--line-strong); border-radius: 14px; background: var(--surface-2);
-  font-size: 16px; line-height: 1.8; color: var(--ink);
-  transition: border-color 0.16s, background 0.16s, box-shadow 0.16s;
-}
-.notes-textarea:focus { outline: none; border-color: var(--teal); background: #fff; box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.12); }
 
-.notes-upload-zone {
-  display: flex; align-items: center; gap: 14px; padding: 15px 18px;
-  border: 1.5px dashed #bfb39d; border-radius: 14px; background: var(--surface-2); cursor: pointer;
-  transition: border-color 0.16s, background 0.16s;
+/* Word 式所见即所得文档纸面 */
+.notes-rich-editor {
+  position: relative; width: 100%; min-height: 360px; padding: 24px 28px;
+  border: 1px solid var(--line-strong); border-radius: 16px; background: #fffefb;
+  font-size: 16px; line-height: 1.85; color: var(--ink); word-break: break-word;
+  box-shadow: inset 0 1px 4px rgba(13, 34, 41, 0.03);
+  transition: border-color 0.16s, box-shadow 0.16s, background 0.16s;
 }
-.notes-upload-zone:hover, .notes-editor-pane.is-dragover .notes-upload-zone { border-color: var(--teal); background: var(--teal-soft); }
-.notes-upload-icon {
-  width: 42px; height: 42px; flex: 0 0 42px; border-radius: 11px;
-  background: #fff; border: 1px solid var(--line); display: grid; place-items: center; color: var(--teal-deep);
+.notes-rich-editor:focus {
+  outline: none; border-color: var(--teal); background: #fff;
+  box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.11);
 }
-.notes-upload-icon svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-.notes-upload-copy { flex: 1; min-width: 0; }
-.notes-upload-copy strong { display: block; font-size: 14.5px; color: var(--ink); }
-.notes-upload-copy span { display: block; margin-top: 2px; font-size: 13.5px; color: var(--muted); }
-.notes-upload-actions { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; flex-wrap: wrap; }
+.notes-rich-editor.is-empty::before {
+  content: attr(data-placeholder); position: absolute; left: 28px; right: 28px; top: 24px;
+  color: var(--muted-2); pointer-events: none; font-size: 15.5px; line-height: 1.8;
+}
+.notes-doc-line { min-height: 1.85em; }
+.notes-doc-img {
+  position: relative; margin: 16px auto; padding: 10px; max-width: 100%; width: fit-content;
+  border-radius: 14px; border: 1px solid var(--line); background: var(--surface-2);
+  box-shadow: 0 6px 20px rgba(13, 34, 41, 0.06); user-select: none;
+}
+.notes-doc-img img {
+  display: block; max-width: 100%; max-height: 460px; margin: 0 auto;
+  border-radius: 10px; object-fit: contain; cursor: zoom-in; background: #fff;
+}
+.notes-doc-img-del {
+  position: absolute; top: 16px; right: 16px; width: 32px; height: 32px; border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.35); background: rgba(13, 34, 41, 0.78); color: #fff;
+  font-size: 18px; line-height: 1; display: grid; place-items: center;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22); transition: background 0.16s, transform 0.16s;
+}
+.notes-doc-img-del:hover { background: var(--red); transform: scale(1.06); }
 .notes-empty-actions { display: flex; justify-content: center; flex-wrap: wrap; gap: 12px; }
-
-.notes-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); gap: 12px; }
-.notes-preview-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 14px; margin-top: 22px; }
-.notes-img-card {
-  border: 1px solid var(--line); border-radius: 13px; overflow: hidden; background: #fff;
-  box-shadow: var(--shadow-sm); transition: transform 0.16s, box-shadow 0.16s;
-}
-.notes-img-card:hover { transform: translateY(-2px); box-shadow: var(--shadow); }
-.notes-img-trigger { display: block; width: 100%; border: 0; padding: 0; background: var(--surface-2); cursor: zoom-in; }
-.notes-img-trigger img { display: block; width: 100%; height: 128px; object-fit: cover; }
-.notes-preview-gallery .notes-img-trigger img { height: 170px; }
-.notes-img-meta {
-  display: flex; align-items: center; justify-content: space-between; gap: 6px;
-  padding: 7px 10px; font-family: var(--font-mono); font-size: 13px; color: var(--muted);
-}
-.notes-img-del {
-  width: 26px; height: 26px; border-radius: 7px; border: 0;
-  background: var(--surface-3); color: var(--ink-2); display: grid; place-items: center;
-}
-.notes-img-del:hover { background: var(--red-soft); color: var(--red); }
-.notes-img-del svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; }
 
 .notes-preview { padding: 28px 32px 32px; }
 .notes-preview-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 12px; }
@@ -1285,11 +1275,10 @@ body.notes-lb-open { overflow: hidden; }
   .question-head, .question-stem, .question-body, .question-foot { padding-left: 20px; padding-right: 20px; }
   .k-detail-head, .k-detail-body, .k-detail-foot { padding-left: 20px; padding-right: 20px; }
   .notes-editor-bar, .notes-editor-body, .notes-preview { padding-left: 18px; padding-right: 18px; }
+  .notes-bar-right { width: 100%; flex-wrap: wrap; }
   .notes-meta-controls { grid-template-columns: 1fr; }
-  .notes-upload-zone { flex-wrap: wrap; }
-  .notes-upload-actions { width: 100%; }
-  .notes-upload-actions .btn { flex: 1 1 130px; }
-  .notes-gallery, .notes-preview-gallery { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .notes-rich-editor { padding: 18px 16px; min-height: 280px; }
+  .notes-rich-editor.is-empty::before { left: 16px; right: 16px; top: 18px; }
   .filter-row { grid-template-columns: 1fr; gap: 6px; }
   .stat-strip, .result-grid, .form-grid { grid-template-columns: 1fr; }
   .diag-svg { min-width: 340px; }
