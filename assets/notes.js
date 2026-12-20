@@ -1,4 +1,11 @@
-/* CG · 图形学冲刺舱 —— 学习笔记模块（IndexedDB 持久化 + 图片压缩/粘贴/拖拽/灯箱 + KaTeX 预览 + 题目联动） */
+/* CG · 图形学冲刺舱 —— 学习笔记模块
+ * 特性：
+ * - IndexedDB 持久化（cg_sprint_notes_db_v1 / notes，异常环境优雅降级 localStorage）
+ * - 全场景 Ctrl+V 粘贴截图（window 捕获阶段、空态/编辑/预览全支持、兼容空 MIME / text/html dataURI / navigator.clipboard.read() 兜底）
+ * - 串行队列防快速连按吞图 + Canvas 自动压缩（长边 ≤ 1400px，JPEG 0.85）
+ * - 正文光标处内联插入 ![截图 N](note-img:<id>)，预览态原位图文混排 + KaTeX 公式 + 灯箱大图查看
+ * - 与题库双向联动、按章筛选、关键词搜索、笔记包 JSON 导入导出（按 id 合并去重）
+ */
 (function (root) {
   'use strict';
 
@@ -9,6 +16,7 @@
   const MAX_IMAGE_SIDE = 1400;
   const JPEG_QUALITY = 0.85;
   const MAX_FILE_BYTES = 25 * 1024 * 1024;
+  const INLINE_IMG_RE = /!\[([^\]]*)\]\(note-img:([A-Za-z0-9_-]+)\)/g;
 
   const doc = root.document;
   const M = () => root.CGMath || null;
@@ -18,6 +26,7 @@
     upload: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>',
     download: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v12M7 11l5 5 5-5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>',
     image: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="m4 17 5-5 4 4 2.5-2.5L20 18"/></svg>',
+    clipboard: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="2.5" width="8" height="4" rx="1.2"/><path d="M16 4.5h2a2 2 0 0 1 2 2V19a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6.5a2 2 0 0 1 2-2h2"/></svg>',
     trash: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13M9 7V4h6v3"/></svg>',
     close: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>',
     edit: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
@@ -48,13 +57,15 @@
     mode: 'edit', // 'edit' | 'preview'
     saveStatus: '', // '' | 'saving' | 'saved'
     uploading: false,
-    dragDepth: 0,
+    uploadQueue: [],
+    processingQueue: false,
+    lastPasteAt: 0,
     saveTimer: null,
     dirtyId: null,
     lightbox: { open: false, src: '', name: '', size: 0 }
   };
 
-  /* ================= 通用辅助 ================= */
+  /* ================= 通用工具 ================= */
   function esc(v) {
     const mathApi = M();
     if (mathApi && mathApi.escapeHtml) return mathApi.escapeHtml(v);
@@ -90,12 +101,23 @@
   function sortNotes(list) {
     return list.sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
   }
+  function isEditableEl(el) {
+    if (!el) return false;
+    if (el.isContentEditable) return true;
+    const tag = el.tagName;
+    if (tag === 'TEXTAREA') return !el.disabled && !el.readOnly;
+    if (tag === 'INPUT') {
+      const t = String(el.type || 'text').toLowerCase();
+      return !el.disabled && !el.readOnly && !['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'range'].includes(t);
+    }
+    return false;
+  }
   function sanitizeImage(img) {
     if (!img || typeof img !== 'object' || typeof img.dataUrl !== 'string' || !img.dataUrl.startsWith('data:image/')) return null;
     return {
       id: typeof img.id === 'string' && img.id ? img.id : uid('img'),
       dataUrl: img.dataUrl,
-      name: String(img.name || '图片.jpg').slice(0, 120),
+      name: String(img.name || '截图.jpg').slice(0, 120),
       size: Number(img.size) > 0 ? Math.round(Number(img.size)) : dataUrlBytes(img.dataUrl)
     };
   }
@@ -217,7 +239,81 @@
     });
   }
 
-  /* ================= 图片压缩 ================= */
+  /* ================= 剪贴板图片解析 & Canvas 压缩 ================= */
+  function dataUrlToBlob(dataUrl) {
+    try {
+      const m = String(dataUrl || '').match(/^data:(image\/[a-zA-Z0-9.+-]+)(;base64)?,([\s\S]+)$/);
+      if (!m) return null;
+      const mime = m[1].toLowerCase();
+      if (/svg/i.test(mime)) return null;
+      const isB64 = !!m[2];
+      const payload = m[3];
+      let bytes;
+      if (isB64) {
+        const bin = root.atob(payload.replace(/\s+/g, ''));
+        bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      } else {
+        const str = decodeURIComponent(payload);
+        bytes = new Uint8Array(str.length);
+        for (let i = 0; i < str.length; i++) bytes[i] = str.charCodeAt(i);
+      }
+      const ext = mime.split('/')[1].replace(/[^a-z0-9]/g, '') || 'png';
+      const blob = new Blob([bytes], { type: mime });
+      blob.name = '粘贴截图.' + ext;
+      return blob;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function extractImagesFromHtml(html) {
+    if (!html || html.indexOf('data:image/') === -1) return [];
+    const blobs = [];
+    const re = /src\s*=\s*["'](data:image\/[^"']+)["']/gi;
+    let match;
+    while ((match = re.exec(html))) {
+      const b = dataUrlToBlob(match[1]);
+      if (b) blobs.push(b);
+      if (blobs.length >= 8) break;
+    }
+    return blobs;
+  }
+
+  async function hasImageMagicBytes(blob) {
+    if (!blob || typeof blob.slice !== 'function') return false;
+    try {
+      const head = blob.slice(0, 12);
+      let buf;
+      if (typeof head.arrayBuffer === 'function') {
+        buf = await head.arrayBuffer();
+      } else {
+        buf = await new Promise((resolve, reject) => {
+          const fr = new FileReader();
+          fr.onload = () => resolve(fr.result);
+          fr.onerror = reject;
+          fr.readAsArrayBuffer(head);
+        });
+      }
+      const b = new Uint8Array(buf);
+      if (b.length < 4) return false;
+      // PNG: 89 50 4E 47
+      if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47) return true;
+      // JPEG: FF D8 FF
+      if (b[0] === 0xFF && b[1] === 0xD8 && b[2] === 0xFF) return true;
+      // GIF: 47 49 46 38
+      if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) return true;
+      // BMP: 42 4D
+      if (b[0] === 0x42 && b[1] === 0x4D) return true;
+      // WebP: RIFF....WEBP
+      if (b.length >= 12 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
+          b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) return true;
+      return false;
+    } catch (err) {
+      return false;
+    }
+  }
+
   function loadImageEl(file) {
     return new Promise((resolve, reject) => {
       const url = URL.createObjectURL(file);
@@ -228,13 +324,22 @@
     });
   }
 
-  async function compressImageFile(file) {
+  async function compressImageFile(file, opts) {
+    opts = opts || {};
     if (!file) throw new Error('未选择图片');
     const type = String(file.type || '');
     const name = String(file.name || '截图.jpg');
-    const isImage = /^image\//i.test(type) || /\.(png|jpe?g|jfif|webp|gif|bmp)$/i.test(name);
-    if (!isImage || /svg/i.test(type)) throw new Error('仅支持 JPG / PNG / WebP / GIF 图片');
+    if (/svg/i.test(type)) throw new Error('不支持 SVG 图片');
     if (file.size && file.size > MAX_FILE_BYTES) throw new Error('单张图片不能超过 25 MB');
+
+    const byMimeOrExt = /^image\//i.test(type) || /\.(png|jpe?g|jfif|webp|gif|bmp)$/i.test(name);
+    if (!byMimeOrExt) {
+      // 兼容 Windows 截图工具 MIME 为空且无后缀的场景：校验二进制魔数或尝试图像解码
+      const magicOk = await hasImageMagicBytes(file);
+      if (!magicOk && !opts.allowUnknownType) {
+        throw new Error('仅支持 JPG / PNG / WebP / GIF / BMP 图片');
+      }
+    }
 
     let source = null, width = 0, height = 0;
     if (typeof root.createImageBitmap === 'function') {
@@ -265,12 +370,45 @@
     if (source && typeof source.close === 'function') { try { source.close(); } catch (err) { /* ignore */ } }
 
     const dataUrl = canvas.toDataURL('image/jpeg', JPEG_QUALITY);
+    const cleanName = (name && name.trim() ? name.trim() : '截图').replace(/\.[^.]+$/, '') + '.jpg';
     return {
       id: uid('img'),
       dataUrl: dataUrl,
-      name: name.replace(/\.[^.]+$/, '') + '.jpg',
+      name: cleanName,
       size: dataUrlBytes(dataUrl)
     };
+  }
+
+  async function readImagesFromClipboardAPI() {
+    const clip = root.navigator && root.navigator.clipboard;
+    if (!clip || typeof clip.read !== 'function') {
+      return { ok: false, reason: 'UNSUPPORTED', files: [] };
+    }
+    try {
+      const items = await clip.read();
+      const files = [];
+      for (const item of items) {
+        const types = Array.isArray(item.types) ? item.types : [];
+        const imgType = types.find((t) => /^image\//i.test(t) && !/svg/i.test(t));
+        if (imgType) {
+          const blob = await item.getType(imgType);
+          if (blob && blob.size > 0) {
+            const ext = imgType.split('/')[1].replace(/[^a-z0-9]/g, '') || 'png';
+            blob.name = '剪贴板截图.' + ext;
+            files.push(blob);
+          }
+          continue;
+        }
+        if (types.includes('text/html')) {
+          const htmlBlob = await item.getType('text/html');
+          const htmlText = await htmlBlob.text();
+          extractImagesFromHtml(htmlText).forEach((b) => files.push(b));
+        }
+      }
+      return { ok: true, reason: files.length ? 'OK' : 'NO_IMAGE', files: files };
+    } catch (err) {
+      return { ok: false, reason: 'DENIED', error: err, files: [] };
+    }
   }
 
   /* ================= 业务逻辑 ================= */
@@ -371,15 +509,17 @@
     state.selectedId = note.id;
     state.mode = 'edit';
     state.saveStatus = 'saved';
-    hooks.onUpdate({ keepScroll: true });
-    requestAnimationFrame(() => {
-      const inp = doc && doc.getElementById('notesTitleInput');
-      if (inp && !preset.title) inp.focus();
-      else {
-        const ta = doc && doc.getElementById('notesContentInput');
-        if (ta) ta.focus();
-      }
-    });
+    if (!preset.silent) {
+      hooks.onUpdate({ keepScroll: true });
+      requestAnimationFrame(() => {
+        const inp = doc && doc.getElementById('notesTitleInput');
+        if (inp && !preset.title) inp.focus();
+        else {
+          const ta = doc && doc.getElementById('notesContentInput');
+          if (ta) ta.focus();
+        }
+      });
+    }
     return note;
   }
 
@@ -402,42 +542,168 @@
     hooks.onUpdate({ keepScroll: true });
   }
 
-  async function addImagesToCurrent(fileList) {
+  /* ================= 串行图片入库队列（防连续粘贴吞图 + 光标原位插入） ================= */
+  function captureTextareaContext() {
+    const ta = doc && doc.getElementById('notesContentInput');
+    if (!ta) return { focused: false, start: null, end: null, scrollTop: 0 };
+    const focused = doc.activeElement === ta;
+    return {
+      focused: focused,
+      start: typeof ta.selectionStart === 'number' ? ta.selectionStart : ta.value.length,
+      end: typeof ta.selectionEnd === 'number' ? ta.selectionEnd : ta.value.length,
+      scrollTop: ta.scrollTop || 0
+    };
+  }
+
+  function insertMarkerIntoContent(content, marker, posStart, posEnd) {
+    const text = String(content || '');
+    const start = posStart != null ? Math.max(0, Math.min(text.length, posStart)) : text.length;
+    const end = posEnd != null ? Math.max(start, Math.min(text.length, posEnd)) : start;
+    const before = text.slice(0, start);
+    const after = text.slice(end);
+    const lead = before.length === 0 ? '' : (before.endsWith('\n') ? '' : '\n');
+    const trail = after.length === 0 ? '\n' : (after.startsWith('\n') ? '' : '\n');
+    const inserted = lead + marker + trail;
+    return {
+      text: before + inserted + after,
+      caret: before.length + inserted.length
+    };
+  }
+
+  function enqueueImages(fileList, opts) {
     const files = Array.from(fileList || []).filter(Boolean);
-    if (!files.length || state.uploading) return;
-    let note = currentNote();
-    if (!note) note = await createNote();
+    if (!files.length) return;
+    opts = opts || {};
+    const ctx = captureTextareaContext();
+    state.uploadQueue.push({
+      files: files,
+      allowUnknownType: !!opts.allowUnknownType,
+      sourceLabel: opts.sourceLabel || '图片',
+      restoreFocus: ctx.focused,
+      selStart: ctx.focused ? ctx.start : null,
+      selEnd: ctx.focused ? ctx.end : null,
+      scrollTop: ctx.scrollTop
+    });
+    drainUploadQueue();
+  }
 
+  async function drainUploadQueue() {
+    if (state.processingQueue) return;
+    state.processingQueue = true;
     state.uploading = true;
-    hooks.onUpdate({ keepScroll: true });
+    let totalAdded = 0;
+    let lastError = '';
+    let finalCaret = null;
+    let shouldRestoreFocus = false;
+    let savedScrollTop = 0;
+    let syncedLiveNoteId = null;
+    const pageScrollY = typeof root.scrollY === 'number' ? root.scrollY : 0;
 
-    let added = 0;
-    const errors = [];
-    for (const file of files) {
-      try {
-        const img = await compressImageFile(file);
-        note.images.push(img);
-        added++;
-      } catch (err) {
-        errors.push((file && file.name ? file.name + '：' : '') + (err && err.message ? err.message : '处理失败'));
+    try {
+      while (state.uploadQueue.length) {
+        const job = state.uploadQueue.shift();
+        flushPendingSave();
+        let note = currentNote();
+        if (!note) {
+          note = await createNote({ title: '截图笔记', silent: true });
+        }
+        // 仅在首次处理该笔记时同步输入框里尚未防抖落盘的正文，避免连续队列任务被旧 DOM 覆盖
+        const liveTa = doc && doc.getElementById('notesContentInput');
+        if (liveTa && state.mode === 'edit' && syncedLiveNoteId !== note.id) {
+          note.content = liveTa.value;
+          syncedLiveNoteId = note.id;
+        }
+
+        let curStart = finalCaret != null ? finalCaret : job.selStart;
+        let curEnd = finalCaret != null ? finalCaret : job.selEnd;
+        if (job.restoreFocus) {
+          shouldRestoreFocus = true;
+          savedScrollTop = job.scrollTop;
+        }
+
+        let jobAdded = 0;
+        for (const file of job.files) {
+          try {
+            const img = await compressImageFile(file, { allowUnknownType: job.allowUnknownType });
+            note.images.push(img);
+            const idxNum = note.images.length;
+            const marker = '![截图 ' + idxNum + '](note-img:' + img.id + ')';
+            const res = insertMarkerIntoContent(note.content, marker, curStart, curEnd);
+            note.content = res.text;
+            curStart = res.caret;
+            curEnd = res.caret;
+            finalCaret = res.caret;
+            totalAdded++;
+            jobAdded++;
+          } catch (err) {
+            lastError = (err && err.message) ? err.message : '图片处理失败';
+          }
+        }
+        if (jobAdded > 0) {
+          if (liveTa && state.mode === 'edit') liveTa.value = note.content;
+          note.updatedAt = Date.now();
+          await dbPut(note);
+          state.saveStatus = 'saved';
+        }
+      }
+    } finally {
+      state.uploading = false;
+      state.processingQueue = false;
+      if (totalAdded > 0) {
+        hooks.toast('已插入 ' + totalAdded + ' 张截图（已自动压缩）');
+      } else if (lastError) {
+        hooks.toast(lastError);
+      }
+      hooks.onUpdate({ keepScroll: true });
+      requestAnimationFrame(() => {
+        if (shouldRestoreFocus && state.mode === 'edit') {
+          const ta = doc && doc.getElementById('notesContentInput');
+          if (ta) {
+            try { ta.focus({ preventScroll: true }); } catch (e) { ta.focus(); }
+            if (finalCaret != null && typeof ta.setSelectionRange === 'function') {
+              ta.setSelectionRange(finalCaret, finalCaret);
+            }
+            ta.scrollTop = savedScrollTop;
+          }
+        }
+        if (typeof root.scrollTo === 'function') {
+          try { root.scrollTo(0, pageScrollY); } catch (e) { /* ignore */ }
+        }
+      });
+    }
+  }
+
+  async function pasteFromClipboardAPI(opts) {
+    opts = opts || {};
+    const res = await readImagesFromClipboardAPI();
+    if (res.ok && res.files.length) {
+      enqueueImages(res.files, { allowUnknownType: true, sourceLabel: '剪贴板截图' });
+      return true;
+    }
+    if (!opts.silentOnEmpty) {
+      if (res.reason === 'UNSUPPORTED') {
+        hooks.toast('当前环境不支持一键读取剪贴板，请直接按 Ctrl+V 或点击「插入图片」');
+      } else if (res.reason === 'DENIED') {
+        hooks.toast('浏览器未允许读取剪贴板，请直接按 Ctrl+V 或点击「插入图片」');
+      } else {
+        hooks.toast('剪贴板中未检测到图片，请先截图后再粘贴');
       }
     }
-    state.uploading = false;
-    if (added > 0) {
-      note.updatedAt = Date.now();
-      await dbPut(note);
-      state.saveStatus = 'saved';
-      hooks.toast('已添加并压缩 ' + added + ' 张图片' + (errors.length ? '（部分跳过）' : ''));
-    } else if (errors.length) {
-      hooks.toast(errors[0]);
-    }
-    hooks.onUpdate({ keepScroll: true });
+    return false;
   }
 
   async function removeImageFromCurrent(imgId) {
     const note = currentNote();
     if (!note) return;
+    const liveTa = doc && doc.getElementById('notesContentInput');
+    if (liveTa && state.mode === 'edit') note.content = liveTa.value;
     note.images = note.images.filter((img) => img.id !== imgId);
+    // 清理正文内对应引用标记，避免残留死链
+    const escapedId = imgId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    note.content = note.content
+      .replace(new RegExp('\\n?!\\[[^\\]]*\\]\\(note-img:' + escapedId + '\\)\\n?', 'g'), '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .replace(/^\n+|\n+$/g, '');
     note.updatedAt = Date.now();
     await dbPut(note);
     state.saveStatus = 'saved';
@@ -560,6 +826,48 @@
     if (doc) doc.body.classList.remove('notes-lb-open');
   }
 
+  /* ================= 预览图文混排渲染 ================= */
+  function renderPreviewHTML(note) {
+    const mathApi = M();
+    const renderSeg = (seg) => {
+      if (!seg) return '';
+      return mathApi && mathApi.richText ? mathApi.richText(seg) : esc(seg).replace(/\n/g, '<br>');
+    };
+    const text = String(note.content || '');
+    const imgMap = Object.fromEntries((note.images || []).map((img) => [img.id, img]));
+    const referenced = new Set();
+
+    let html = '';
+    let last = 0;
+    let m;
+    INLINE_IMG_RE.lastIndex = 0;
+    while ((m = INLINE_IMG_RE.exec(text))) {
+      const before = text.slice(last, m.index).replace(/\n+$/, '');
+      if (before) html += '<div class="notes-preview-seg">' + renderSeg(before) + '</div>';
+      const alt = (m[1] || '').trim() || '笔记截图';
+      const imgId = m[2];
+      const img = imgMap[imgId];
+      if (img) {
+        referenced.add(img.id);
+        html += '<figure class="notes-inline-fig">' +
+          '<button class="notes-inline-img-btn" type="button" data-notes-action="lightbox" data-img-id="' + attr(img.id) + '" aria-label="点击放大查看">' +
+            '<img src="' + attr(img.dataUrl) + '" alt="' + attr(alt) + '">' +
+          '</button>' +
+          '<figcaption><span>' + esc(alt) + '</span><span>' + esc(formatBytes(img.size)) + ' · 点击放大</span></figcaption>' +
+        '</figure>';
+      }
+      last = m.index + m[0].length;
+    }
+    const tail = text.slice(last).replace(/^\n+/, '');
+    if (tail) html += '<div class="notes-preview-seg">' + renderSeg(tail) + '</div>';
+
+    if (!html && (!note.images || !note.images.length)) {
+      html = '<p class="muted">（正文为空，切换到「编辑」写下内容，或直接按 Ctrl+V 粘贴截图）</p>';
+    }
+    const unreferenced = (note.images || []).filter((img) => !referenced.has(img.id));
+    return { bodyHtml: html, unreferenced: unreferenced };
+  }
+
   /* ================= 视图 HTML 渲染 ================= */
   function chapterLabel(chId) {
     if (!chId || chId === 'all') return '通用笔记';
@@ -587,12 +895,12 @@
   function galleryHTML(images, editable) {
     if (!images || !images.length) return '';
     return '<div class="' + (editable ? 'notes-gallery' : 'notes-preview-gallery') + '">' +
-      images.map((img) =>
+      images.map((img, i) =>
         '<div class="notes-img-card">' +
           '<button class="notes-img-trigger" type="button" data-notes-action="lightbox" data-img-id="' + attr(img.id) + '" aria-label="点击查看大图">' +
             '<img src="' + attr(img.dataUrl) + '" alt="' + attr(img.name) + '">' +
           '</button>' +
-          '<div class="notes-img-meta"><span>' + esc(formatBytes(img.size)) + '</span>' +
+          '<div class="notes-img-meta"><span>#' + (i + 1) + ' · ' + esc(formatBytes(img.size)) + '</span>' +
             (editable ? '<button class="notes-img-del" type="button" data-notes-action="remove-image" data-img-id="' + attr(img.id) + '" aria-label="删除图片">' + ICONS.close + '</button>' : '') +
           '</div>' +
         '</div>'
@@ -602,10 +910,13 @@
 
   function editorPaneHTML(note) {
     if (!note) {
-      return '<div class="panel notes-empty-pane">' +
+      return '<div class="panel notes-empty-pane" id="notesEditorPane">' +
         '<h2>开始记录你的第一条图形学笔记</h2>' +
-        '<p>支持插入公式（如 <code>$I_d = k_d I_l \\max(0, \\mathbf{n}\\cdot\\mathbf{l})$</code>）、直接粘贴截图或拍照上传，并可关联题库题目随时回看。</p>' +
-        '<button class="btn btn-primary btn-lg" type="button" data-notes-action="new">' + ICONS.plus + '新建第一条笔记</button>' +
+        '<p>支持随时按 <strong>Ctrl+V</strong> 直接粘贴截图（Win+Shift+S / 微信 / QQ / 网页复制图片），也支持 <code>$...$</code>、<code>$$...$$</code> 数学公式预览与题目关联。</p>' +
+        '<div class="notes-empty-actions">' +
+          '<button class="btn btn-primary btn-lg" type="button" data-notes-action="new">' + ICONS.plus + '新建第一条笔记</button>' +
+          '<button class="btn btn-teal btn-lg" type="button" data-notes-action="paste-clipboard">' + ICONS.clipboard + '粘贴截图新建</button>' +
+        '</div>' +
       '</div>';
     }
 
@@ -621,25 +932,23 @@
         '<button class="notes-mode-btn' + (isPreview ? ' active' : '') + '" type="button" data-notes-action="mode" data-mode="preview">' + ICONS.eye + '预览</button>' +
       '</div>' +
       '<div class="notes-bar-right">' +
+        '<button class="btn btn-soft btn-sm notes-paste-btn" type="button" data-notes-action="paste-clipboard" title="从剪贴板读取截图并插入">' + ICONS.clipboard + '粘贴截图</button>' +
         '<span id="notesSaveState" class="notes-save-state' + (state.saveStatus ? ' ' + state.saveStatus : '') + '">' + esc(saveText) + '</span>' +
         '<button class="btn btn-ghost btn-sm notes-del-btn" type="button" data-notes-action="delete" data-id="' + attr(note.id) + '">' + ICONS.trash + '删除</button>' +
       '</div>' +
     '</div>';
 
     if (isPreview) {
-      const mathApi = M();
-      const rendered = note.content.trim()
-        ? (mathApi && mathApi.richText ? mathApi.richText(note.content) : esc(note.content).replace(/\n/g, '<br>'))
-        : '<p class="muted">（正文为空，切换到「编辑」写下内容或插入公式）</p>';
-      return '<div class="panel notes-editor-pane">' + topBar +
+      const rendered = renderPreviewHTML(note);
+      return '<div class="panel notes-editor-pane" id="notesEditorPane">' + topBar +
         '<article class="notes-preview">' +
           '<div class="notes-preview-meta">' +
             '<span class="badge badge-teal">' + esc(chapterLabel(note.chapter)) + '</span>' +
             (linkedQ ? '<button class="notes-q-link" type="button" data-notes-action="goto-question" data-qid="' + attr(linkedQ.id) + '">' + esc(linkedQ.id + ' · ' + linkedQ.title) + ICONS.arrowUpRight + '</button>' : '') +
           '</div>' +
           '<h2 class="notes-preview-title">' + esc(note.title.trim() || '未命名笔记') + '</h2>' +
-          '<div class="notes-preview-body">' + rendered + '</div>' +
-          galleryHTML(note.images, false) +
+          '<div class="notes-preview-body">' + rendered.bodyHtml + '</div>' +
+          galleryHTML(rendered.unreferenced, false) +
         '</article>' +
       '</div>';
     }
@@ -657,14 +966,17 @@
           '<div class="field"><label for="notesQuestionSelect">关联题目</label><select id="notesQuestionSelect" data-notes-field="questionId">' + qOpts + '</select></div>' +
           (linkedQ ? '<button class="btn btn-soft btn-sm notes-goto-btn" type="button" data-notes-action="goto-question" data-qid="' + attr(linkedQ.id) + '">查看原题' + ICONS.arrowUpRight + '</button>' : '') +
         '</div>' +
-        '<textarea id="notesContentInput" class="notes-textarea" data-notes-field="content" placeholder="写下推导过程、易错总结或课堂要点；支持行内 $...$ 与块级 $$...$$ 公式，也可直接 Ctrl+V 粘贴截图…" aria-label="笔记正文">' + esc(note.content) + '</textarea>' +
+        '<textarea id="notesContentInput" class="notes-textarea" data-notes-field="content" placeholder="支持直接 Ctrl+V 粘贴截图（自动插入光标处，预览态原位显示），也支持 $...$ 行内公式与 $$...$$ 块级公式…" aria-label="笔记正文">' + esc(note.content) + '</textarea>' +
+        galleryHTML(note.images, true) +
         '<div class="notes-upload-zone" id="notesDropzone" role="button" tabindex="0" data-notes-action="pick-images">' +
           '<span class="notes-upload-icon">' + ICONS.upload + '</span>' +
-          '<div class="notes-upload-copy"><strong>' + (state.uploading ? '正在压缩并保存图片…' : '点击选图、拖拽图片，或按 Ctrl+V 直接粘贴截图') + '</strong><span>自动压缩（长边 ≤ 1400px），手机支持相册或拍照</span></div>' +
-          '<button class="btn btn-soft btn-sm" type="button" data-notes-action="pick-images" tabindex="-1"' + (state.uploading ? ' disabled' : '') + '>' + ICONS.image + '插入图片</button>' +
+          '<div class="notes-upload-copy"><strong>' + (state.uploading ? '正在压缩并插入截图…' : '支持直接 Ctrl+V 粘贴截图、拖拽图片或点此选图') + '</strong><span>自动压缩（长边 ≤ 1400px），预览模式原位图文混排、点击大图放大</span></div>' +
+          '<div class="notes-upload-actions">' +
+            '<button class="btn btn-teal btn-sm" type="button" data-notes-action="paste-clipboard" tabindex="-1">' + ICONS.clipboard + '粘贴截图</button>' +
+            '<button class="btn btn-soft btn-sm" type="button" data-notes-action="pick-images" tabindex="-1">' + ICONS.image + '选择图片</button>' +
+          '</div>' +
         '</div>' +
         '<input type="file" id="notesImageInput" accept="image/*" multiple hidden>' +
-        galleryHTML(note.images, true) +
       '</div>' +
     '</div>';
   }
@@ -685,7 +997,7 @@
 
     return '<div class="page-enter">' +
       '<div class="page-head"><div><div class="eyebrow"><span class="dot"></span>学习笔记</div><h1>图形学笔记本</h1>' +
-      '<p>笔记与图片保存在当前设备浏览器本地（不同用户/设备互不干扰），可通过导出/导入同步。</p></div>' +
+      '<p>笔记与图片保存在当前设备浏览器本地（不同用户/设备互不干扰），支持直接 Ctrl+V 粘贴截图，可通过导出/导入同步。</p></div>' +
       '<div class="page-head-actions">' + actions + '</div></div>' +
       '<div class="notes-layout">' +
         '<aside class="panel notes-sidebar">' +
@@ -700,7 +1012,37 @@
     '</div>';
   }
 
-  /* ================= 事件绑定 ================= */
+  /* ================= 全局事件绑定（含捕获阶段全状态 Ctrl+V） ================= */
+  function extractClipboardImages(clipboardData) {
+    if (!clipboardData) return [];
+    const files = [];
+    // 1. 优先从 items 提取（覆盖 image/* 与部分 Windows 工具空 MIME 的 file 项）
+    const items = clipboardData.items ? Array.from(clipboardData.items) : [];
+    for (const item of items) {
+      if (!item || item.kind !== 'file') continue;
+      const t = String(item.type || '');
+      if (/^image\//i.test(t) || !t) {
+        const f = item.getAsFile();
+        if (f && (f.size > 0 || /^image\//i.test(f.type || ''))) files.push(f);
+      }
+    }
+    // 2. 兜底从 files 提取（仅在 items 未取到时，避免双份重复）
+    if (!files.length && clipboardData.files && clipboardData.files.length) {
+      for (const f of Array.from(clipboardData.files)) {
+        if (!f) continue;
+        const t = String(f.type || '');
+        const n = String(f.name || '');
+        if (/^image\//i.test(t) || !t || /\.(png|jpe?g|jfif|webp|gif|bmp)$/i.test(n)) files.push(f);
+      }
+    }
+    // 3. 兜底从 text/html 提取 <img src="data:image/...">
+    if (!files.length && typeof clipboardData.getData === 'function') {
+      const html = clipboardData.getData('text/html') || '';
+      if (html) extractImagesFromHtml(html).forEach((b) => files.push(b));
+    }
+    return files;
+  }
+
   function bindEvents() {
     if (!doc || bindEvents._done) return;
     bindEvents._done = true;
@@ -738,8 +1080,15 @@
           return;
         }
         case 'pick-images': {
+          event.stopPropagation();
           const inp = doc.getElementById('notesImageInput');
           if (inp) inp.click();
+          return;
+        }
+        case 'paste-clipboard': {
+          event.preventDefault();
+          event.stopPropagation();
+          pasteFromClipboardAPI({ silentOnEmpty: false });
           return;
         }
         case 'remove-image': {
@@ -775,10 +1124,7 @@
       if (el.matches('[data-notes-search]')) {
         state.search = el.value;
         const body = doc.getElementById('notesListBody');
-        if (body) {
-          const list = filteredNotes();
-          body.innerHTML = noteListItemsHTML(list, state.selectedId);
-        }
+        if (body) body.innerHTML = noteListItemsHTML(filteredNotes(), state.selectedId);
         return;
       }
       if (el.matches('[data-notes-field="title"]') || el.matches('[data-notes-field="content"]')) {
@@ -796,7 +1142,7 @@
       if (el.id === 'notesImageInput') {
         const files = Array.from(el.files || []);
         el.value = '';
-        if (files.length) addImagesToCurrent(files);
+        if (files.length) enqueueImages(files, { allowUnknownType: false, sourceLabel: '选择图片' });
         return;
       }
       if (el.id === 'notesImportInput') {
@@ -822,7 +1168,30 @@
       }
     });
 
-    doc.addEventListener('keydown', (event) => {
+    // window 捕获阶段监听 paste：空状态、编辑态、预览态、光标在不在输入框内全部生效！
+    const targetWin = root.addEventListener ? root : doc;
+    targetWin.addEventListener('paste', (event) => {
+      if (!hooks.isActiveView()) return;
+      if (root.CGAIUI && root.CGAIUI.isOpen && root.CGAIUI.isOpen()) return;
+      if (state.lightbox.open) return;
+
+      state.lastPasteAt = Date.now();
+      const data = event.clipboardData || root.clipboardData;
+      const files = extractClipboardImages(data);
+      if (files.length) {
+        event.preventDefault();
+        enqueueImages(files, { allowUnknownType: true, sourceLabel: 'Ctrl+V 截图' });
+        return;
+      }
+      // 仅当剪贴板没有纯文本（绝不干扰搜索框/标题框/正文粘贴文字）时，兜底调用 Async Clipboard API
+      const plain = data && typeof data.getData === 'function' ? data.getData('text/plain') : '';
+      if (!plain) {
+        pasteFromClipboardAPI({ silentOnEmpty: true });
+      }
+    }, true);
+
+    // keydown 兜底：部分浏览器在焦点不在可编辑区时按 Ctrl+V 不触发 paste，延时 40ms 调 clipboard.read()
+    targetWin.addEventListener('keydown', (event) => {
       if (state.lightbox.open && event.key === 'Escape') {
         event.preventDefault();
         closeLightbox();
@@ -832,37 +1201,27 @@
         event.preventDefault();
         const inp = doc.getElementById('notesImageInput');
         if (inp) inp.click();
+        return;
       }
-    });
-
-    // 剪贴板 Ctrl+V 粘贴图片（在学习笔记页面生效，且 AI 弹窗未打开时）
-    doc.addEventListener('paste', (event) => {
-      if (!hooks.isActiveView() || state.mode !== 'edit') return;
+      if (!hooks.isActiveView()) return;
       if (root.CGAIUI && root.CGAIUI.isOpen && root.CGAIUI.isOpen()) return;
-      const data = event.clipboardData;
-      if (!data) return;
-      const files = [];
-      Array.from(data.items || []).forEach((item) => {
-        if (item && item.kind === 'file' && /^image\//i.test(item.type || '')) {
-          const f = item.getAsFile();
-          if (f) files.push(f);
-        }
-      });
-      if (!files.length) {
-        Array.from(data.files || []).forEach((f) => {
-          if (f && (/^image\//i.test(f.type || '') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name || ''))) files.push(f);
-        });
-      }
-      if (files.length) {
-        event.preventDefault();
-        addImagesToCurrent(files);
-      }
-    });
+      if (state.lightbox.open) return;
 
-    // 拖拽图片到编辑器/上传区
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && String(event.key || '').toLowerCase() === 'v') {
+        if (isEditableEl(doc.activeElement)) return;
+        const pressedAt = Date.now();
+        setTimeout(() => {
+          if (state.lastPasteAt < pressedAt) {
+            pasteFromClipboardAPI({ silentOnEmpty: true });
+          }
+        }, 40);
+      }
+    }, true);
+
+    // 拖拽图片到编辑器/上传区（空状态/编辑/预览全支持）
     const hasFiles = (e) => e.dataTransfer && e.dataTransfer.types && Array.from(e.dataTransfer.types).includes('Files');
     doc.addEventListener('dragover', (e) => {
-      if (!hooks.isActiveView() || state.mode !== 'edit' || !hasFiles(e)) return;
+      if (!hooks.isActiveView() || !hasFiles(e)) return;
       e.preventDefault();
       const pane = doc.getElementById('notesEditorPane');
       if (pane) pane.classList.add('is-dragover');
@@ -875,14 +1234,12 @@
       }
     });
     doc.addEventListener('drop', (e) => {
-      if (!hooks.isActiveView() || state.mode !== 'edit' || !hasFiles(e)) return;
+      if (!hooks.isActiveView() || !hasFiles(e)) return;
       e.preventDefault();
       const pane = doc.getElementById('notesEditorPane');
       if (pane) pane.classList.remove('is-dragover');
-      const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []).filter((f) =>
-        f && (/^image\//i.test(f.type || '') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name || ''))
-      );
-      if (files.length) addImagesToCurrent(files);
+      const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []).filter(Boolean);
+      if (files.length) enqueueImages(files, { allowUnknownType: true, sourceLabel: '拖拽图片' });
     });
 
     if (root.addEventListener) {
@@ -925,6 +1282,8 @@
     isLightboxOpen: function () { return state.lightbox.open; },
     closeLightbox: closeLightbox,
     compressImageFile: compressImageFile,
+    pasteFromClipboardAPI: pasteFromClipboardAPI,
+    extractImagesFromHtml: extractImagesFromHtml,
     getNotes: function () { return state.notes.slice(); },
     exportNotesBundle: exportNotesBundle
   };
